@@ -1,9 +1,9 @@
-"""``_check_*_integrity`` 只校验不下载 + 抛错文案测试（阶段 4 / 阶段 7）。
+"""``_check_*_integrity`` 只校验不下载 + 抛错文案测试（阶段 4 / 阶段 7 / 任务 101）。
 
 覆盖：
     - bins 缺失 → RuntimeError，信息含本地路径 + 官方 Release URL
-    - 模型分片缺失 → RuntimeError，信息含**缺失清单 + 本地路径 + HF 仓库 + 下载指引**
-    - 编程档指向 Coder 家族仓库
+    - Qwen4 模型文件缺失 → RuntimeError，信息含**缺失清单 + 本地路径 + HF 仓库 + 下载指引**
+    - 4 个模式共用同一套 Qwen4 文件（Compact + PLE Q4 + MTP + Vision + tokenizer）
     - 全程**不触发任何网络下载**（load 只校验）
 """
 
@@ -42,7 +42,7 @@ def test_bins_missing_raises_with_path_and_release_url(engine):
     msg = str(ei.value)
     assert "可执行文件缺失" in msg
     assert str(engine.config.bins_dir) in msg
-    assert "v0.1.45" in msg                     # 官方 Release 版本
+    assert "v0.2.46" in msg                     # 官方 Release 版本
     assert "github.com/Niko1221/Strata" in msg
 
 
@@ -52,21 +52,30 @@ def test_models_missing_raises_with_manifest_and_repo(engine):
     msg = str(ei.value)
     assert "模型文件不完整" in msg
     assert str(engine.config.model_dir) in msg
-    assert "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF" in msg
+    assert "strata-engine/Qwen4-35B-A3B-Strata" in msg
     assert "下载缺失文件" in msg
-    # 缺失清单应含 IQ2_XS 两个分片 + mmproj（balanced 含 vision）
-    # 注：MTP draft 由 Strata setup.py 构建到数据目录，不在模型目录，故不在此清单
-    assert "IQ2_XS-00001-of-00002.gguf" in msg
-    assert "IQ2_XS-00002-of-00002.gguf" in msg
-    assert "mmproj-Qwen3.8-Flash-Next-BF16.gguf" in msg
+    # 缺失清单：主权重 + PLE Q4 + MTP + Vision + tokenizer 4 文件
+    for fname in (
+        "Qwen4-35B-A3B-Compact.strata",
+        "Qwen4-35B-A3B-PLE-Q4.gguf",
+        "Qwen4-35B-A3B-MTP.strata",
+        "Qwen4-35B-A3B-Vision.strata",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "generation_config.json",
+    ):
+        assert fname in msg, f"缺失清单缺少 {fname}"
+    # 8 个文件全部缺失（目录预建但为空）
+    assert "缺失 8 个文件" in msg
 
 
-def test_coder_variant_points_to_coder_repo(engine):
-    with pytest.raises(RuntimeError) as ei:
-        engine._check_models_dir_integrity("strata/coder")
-    msg = str(ei.value)
-    assert "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF" in msg
-    assert "IQ1_M-00001-of-00002.gguf" in msg
+def test_all_four_variants_require_same_qwen4_files(engine):
+    """4 个模式共用同一套 Qwen4 模型文件（含 tokenizer 子目录）。"""
+    for variant in ("strata/fast", "strata/balanced", "strata/compact", "strata/long"):
+        with pytest.raises(RuntimeError) as ei:
+            engine._check_models_dir_integrity(variant)
+        assert "缺失 8 个文件" in str(ei.value)
 
 
 def test_bins_present_passes_without_network(tmp_path):

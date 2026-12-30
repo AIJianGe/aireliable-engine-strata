@@ -1,14 +1,12 @@
-"""Strata LLM 模型/模式扫描器（6 模式 variant 版）。
+"""Strata LLM 模型/模式扫描器（Qwen4-35B-A3B，4 模式 variant 版）。
 
 扫描 ``models/llm/checkpoints/strata/`` 目录，识别可用的命名模式。
 
-6 模式设计（见 ``schemas.MODES``）：
-    - strata/fast     极速 / q2_0     / 32K
-    - strata/balanced 均衡 / IQ2_XS    / 128K（★默认，含 MTP + vision）
-    - strata/quality  质量 / IQ3_XXS   / 128K
-    - strata/long     长文 / IQ2_XS    / 256K
-    - strata/coder    编程 / IQ1_M     / 32K（Coder 家族）
-    - strata/compact  精简 / IQ2_XS    / 32K（低内存）
+4 模式设计（见 ``schemas.MODES``，共用 Compact 档权重 + PLE Q4）：
+    - strata/fast     极速 / 16K（无 MTP/vision）
+    - strata/balanced 均衡 / 128K（★默认，含 MTP + vision）
+    - strata/compact  精简 / 32K（无 MTP/vision，低内存）
+    - strata/long     长文 / 256K（无 MTP/vision）
 
 方案 B 约定（与 video_up_enlarge 一致）：
     优先调用平台 API（``engine.get_variants()``）获取 variant 可用性，
@@ -16,22 +14,22 @@
     并输出「variant 扫描路径：平台 API / 本地 fallback（原因：…）」。
 
 本地 fallback 检查策略（project-rules §第二部分 5）：
-    - 只检查「该模式的**任一 GGUF 分片**是否落盘」这一标志文件存在性，
-      **不校验大小、不要求全部分片齐全**
+    - 只检查主权重 ``Qwen4-35B-A3B-Compact.strata`` 是否落盘这一标志文件存在性，
+      **不校验大小、不要求其余文件齐全**
       （下载一半时也不能让模式从 UI 消失，否则用户失去下载入口）
     - 完整性校验由平台 API（key_files 机制）或 ``engine._load_impl`` 兜底
 
 模型目录结构（与 manifest.yaml model_files.target_dir 一致）：
     models/llm/checkpoints/strata/
-    ├── Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
-    ├── Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf
-    ├── Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0000{1,2}-of-00002.gguf   （均衡/长文/精简共用）
-    ├── Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf
-    ├── Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-0000{1,2}-of-00002.gguf
-    └── mmproj-Qwen3.8-Flash-Next-BF16.gguf                         （vision）
-
-注：MTP draft 层不是模型目录里的 GGUF，由 Strata ``setup.py`` 从 Qwen BF16
-    checkpoint 抽取构建到 ``<strata_data_dir>/mtp/``，不经本目录扫描/校验。
+    ├── Qwen4-35B-A3B-Compact.strata     （主权重，4 模式共用）
+    ├── Qwen4-35B-A3B-PLE-Q4.gguf        （PLE 词表 Q4）
+    ├── Qwen4-35B-A3B-MTP.strata         （MTP 草稿层）
+    ├── Qwen4-35B-A3B-Vision.strata      （vision 多模态）
+    └── tokenizer/
+        ├── tokenizer.json
+        ├── tokenizer_config.json
+        ├── chat_template.jinja
+        └── generation_config.json
 """
 
 from __future__ import annotations
@@ -41,10 +39,12 @@ from pathlib import Path
 from typing import Optional
 
 from .schemas import (
+    BASE_MODEL,
     MODES,
-    MMPROJ_FILENAME,
+    QWEN4_ALL_RELPATHS,
+    QWEN4_COMPACT_FILENAME,
+    QWEN4_HF_REPO,
     StrataVariantInfo,
-    shard_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ _KNOWN_VARIANTS: list[dict] = MODES
 
 
 class ModelScanner:
-    """Strata 模式扫描器（6 模式 variant 版）。
+    """Strata 模式扫描器（Qwen4-35B-A3B，4 模式 variant 版）。
 
     方案 B：优先调用平台 API，fallback 到本地扫描。
     """
@@ -151,7 +151,7 @@ class ModelScanner:
     # ===== 本地扫描 =====
 
     def _scan_locally(self) -> list[StrataVariantInfo]:
-        """fallback 本地扫描（只检查标志文件「任一 GGUF 分片」存在性，不校验大小）。"""
+        """fallback 本地扫描（只检查主权重标志文件存在性，不校验大小）。"""
         capabilities: list[StrataVariantInfo] = []
 
         if not self.model_dir.exists():
@@ -163,8 +163,8 @@ class ModelScanner:
             ready = self._check_mode_ready(mode_def)
             if not ready:
                 self._logger.debug(
-                    "模式 %s 尚未就位（缺 %s 分片）: %s",
-                    mode_def["name"], mode_def.get("file_tag", ""), self.model_dir,
+                    "模式 %s 尚未就位（缺主权重 %s）: %s",
+                    mode_def["name"], QWEN4_COMPACT_FILENAME, self.model_dir,
                 )
                 continue
 
@@ -181,11 +181,8 @@ class ModelScanner:
         return capabilities
 
     def _check_mode_ready(self, mode_def: dict) -> bool:
-        """检查模式权重是否就位（ANY 语义：该量化档的**任一**分片已落盘即视为可见）。"""
-        for name in self.expected_shard_names(mode_def):
-            if (self.model_dir / name).exists():
-                return True
-        return False
+        """检查模式主权重是否就位（4 模式共用 Compact 权重，存在即视为可见）。"""
+        return (self.model_dir / QWEN4_COMPACT_FILENAME).exists()
 
     # ===== variant 构造 =====
 
@@ -199,8 +196,8 @@ class ModelScanner:
         pv = platform or {}
         return StrataVariantInfo(
             name=mode_def["name"],
-            base_model=pv.get("base_model", "Qwen3.8-Flash-Next"),
-            precision=pv.get("precision", mode_def.get("precision", "IQ2_XS (GGUF)")),
+            base_model=pv.get("base_model", BASE_MODEL),
+            precision=pv.get("precision", mode_def.get("precision", "Compact")),
             loader=pv.get("loader", mode_def.get("loader", "strata")),
             vram_required=pv.get("vram_required", mode_def.get("vram_required", "12GB")),
             available=available,
@@ -208,20 +205,20 @@ class ModelScanner:
             mode_label=mode_def.get("label", ""),
             ctx_recommended=mode_def.get("ctx", 131072),
             ctx_min=mode_def.get("ctx_min", 8192),
-            ctx_max=mode_def.get("ctx_max", 262144),
+            ctx_max=mode_def.get("ctx_max", 1048576),
             mtp=bool(mode_def.get("mtp", False)),
             vision=bool(mode_def.get("vision", False)),
-            ram_required_gb=int(mode_def.get("ram_required_gb", 48)),
+            ram_required_gb=int(mode_def.get("ram_required_gb", 32)),
             low_vram_note=pv.get("low_vram_note", mode_def.get("low_vram_note")),
-            disk_required_gb=float(mode_def.get("disk_required_gb", 68.0)),
+            disk_required_gb=float(mode_def.get("disk_required_gb", 33.0)),
             recommended=bool(mode_def.get("name") == "strata/balanced"),
-            expected_cold_start_s=int(mode_def.get("expected_cold_start_s", 120)),
+            expected_cold_start_s=int(mode_def.get("expected_cold_start_s", 90)),
         )
 
     # ===== 路径与定义解析 =====
 
     def resolve_variant_path(self, variant_name: str) -> Optional[Path]:
-        """根据模式名解析权重目录（本引擎 6 模式共用同一目录）。"""
+        """根据模式名解析权重目录（本引擎 4 模式共用同一目录）。"""
         for mode_def in _KNOWN_VARIANTS:
             if mode_def["name"] == variant_name:
                 return self.model_dir if self.model_dir.exists() else None
@@ -235,18 +232,11 @@ class ModelScanner:
         return None
 
     def expected_shard_names(self, mode_def: dict) -> list[str]:
-        """返回该模式期望的 GGUF 分片文件名列表。"""
-        family = mode_def.get("family", "main")
-        tag = mode_def.get("file_tag", "")
-        total = int(mode_def.get("shards", 2))
-        if not tag:
-            return []
-        return [
-            shard_filename(family, tag, i, total) for i in range(1, total + 1)
-        ]
+        """返回该模式期望的主权重文件名列表（Qwen4 仅一个 .strata 主文件）。"""
+        return [QWEN4_COMPACT_FILENAME]
 
     def expected_shard_paths(self, variant_name: str) -> list[Path]:
-        """返回该模式期望的 GGUF 分片绝对路径列表（供 load 校验）。"""
+        """返回该模式期望的主权重绝对路径列表（供 load 校验）。"""
         mode_def = self.get_variant_definition(variant_name)
         if not mode_def:
             return []
@@ -255,16 +245,17 @@ class ModelScanner:
     def expected_extra_paths(self, variant_name: str) -> list[Path]:
         """返回该模式额外依赖的**模型目录内**文件绝对路径列表。
 
-        仅 mmproj（vision 模式）落在 ``models/llm/checkpoints/strata/``；
-        MTP draft 层由 Strata ``setup.py`` 从 Qwen BF16 checkpoint 抽取并构建到
-        ``<strata_data_dir>/mtp/``（不在模型目录），故不经此校验。
+        Qwen4 全特性基线需要 PLE Q4 + MTP + Vision + tokenizer 全部就位
+        （setup 首次安装即需完整文件集），四个模式共用同一套文件。
         """
         mode_def = self.get_variant_definition(variant_name)
         if not mode_def:
             return []
         extras: list[Path] = []
-        if mode_def.get("vision"):
-            extras.append(self.model_dir / MMPROJ_FILENAME)
+        for rel in QWEN4_ALL_RELPATHS:
+            if rel == QWEN4_COMPACT_FILENAME:
+                continue
+            extras.append(self.model_dir / rel)
         return extras
 
     # ===== 诊断 =====
@@ -272,9 +263,8 @@ class ModelScanner:
     def _warn_nothing_found(self) -> None:
         """扫描无结果时的统一告警（含具体路径 + 仓库 ID + 下载指引）。"""
         self._logger.warning(
-            "未在 %s 中找到任何可用的 chat 模式权重，"
-            "请到「模型管理」界面下载 Qwen3.8-Flash-Next GGUF 分片"
-            "（HuggingFace 仓库：ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF，"
-            "编程档另见 …-Coder-GSQ-RCO-GGUF）",
-            self.model_dir,
+            "未在 %s 中找到任何可用的 chat 模式权重（缺 %s），"
+            "请到「模型管理」界面下载 Qwen4-35B-A3B 模型文件"
+            "（HuggingFace 仓库：%s）",
+            self.model_dir, QWEN4_COMPACT_FILENAME, QWEN4_HF_REPO,
         )

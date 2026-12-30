@@ -214,9 +214,23 @@ def _close_job_object(job: Optional[int]) -> None:
 
 
 def _port_in_use(port: int) -> bool:
-    """检测端口是否被占用（仅 127.0.0.1）。"""
+    """检测端口是否被占用（仅 127.0.0.1）。
+
+    ⚠️ Windows 上 ``SO_REUSEADDR`` 允许绑定到已被其它进程监听的端口（假阴性），
+    实测导致 Strata 与 llama-server 抢同一内部端口（8100）并把推理发到对方。
+    因此先尝试 TCP 连接，再用独占 bind（Windows 用 SO_EXCLUSIVEADDRUSE）兜底。
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform == "win32":
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
         try:
             s.bind(("127.0.0.1", port))
             return False
@@ -247,16 +261,18 @@ async def wait_for_ready(
 ) -> bool:
     """轮询子进程 HTTP 端点，确认 Strata 就绪。
 
-    依次探测 ``/health`` 与 ``/v1/models``（Strata 的 OpenAI 兼容端点）。
+    0.2.16+ 的 ``serve/server.py`` 在模型仍在加载时就已监听 200（``/health`` 返回
+    ``max_context=0``、``/v1/models`` 也可用），**不能**据此判定就绪；必须等到
+    ``/health`` 的 ``max_context > 0``（其源码注释：max_context is 0 until READY）。
+    旧版本（无 ``max_context`` 字段）仍按 ``/health`` 200 判定；仅当 ``/health``
+    返回 404 时才回退探测 ``/v1/models``。
 
     Returns:
         True 表示就绪；超时返回 False
     """
     deadline = time.time() + timeout
-    urls = [
-        f"http://127.0.0.1:{internal_port}/health",
-        f"http://127.0.0.1:{internal_port}/v1/models",
-    ]
+    health_url = f"http://127.0.0.1:{internal_port}/health"
+    models_url = f"http://127.0.0.1:{internal_port}/v1/models"
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), trust_env=False) as client:
         while time.time() < deadline:
             if process is not None and process.poll() is not None:
@@ -264,20 +280,55 @@ async def wait_for_ready(
                     "Strata 子进程在就绪前退出（exit code=%s）", process.returncode
                 )
                 return False
-            for url in urls:
-                try:
-                    resp = await client.get(url)
-                    if resp.status_code < 500:
-                        logger.info("Strata 已就绪（%s → HTTP %s）", url, resp.status_code)
+            try:
+                resp = await client.get(health_url)
+                if resp.status_code == 200:
+                    data: object = None
+                    try:
+                        data = resp.json()
+                    except Exception:  # noqa: BLE001
+                        data = None
+                    if (
+                        isinstance(data, dict)
+                        and "max_context" in data
+                        and not (data.get("max_context") or 0)
+                    ):
+                        # 新布局：进程在监听但引擎尚未 READY，继续轮询
+                        pass
+                    else:
+                        logger.info("Strata 已就绪（%s → HTTP 200）", health_url)
                         return True
-                except Exception:  # noqa: BLE001
-                    pass
+                elif resp.status_code == 404:
+                    # 极老版本无 /health：回退 /v1/models
+                    r2 = await client.get(models_url)
+                    if r2.status_code == 200:
+                        logger.info(
+                            "Strata 已就绪（%s → HTTP 200）", models_url
+                        )
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
             await asyncio.sleep(interval)
     logger.error("Strata 就绪轮询超时（%.0fs，端口 %s）", timeout, internal_port)
     return False
 
 
 # ===== 进程管理器 =====
+
+# 按模式重放配置的阈值（任务 100 T2.2）
+KV_RESIDENT_MIN_CTX = 65536
+KV_RESIDENT_VALUE = 32768
+KV_RESIDENT_MIN_RAM_GB = 48.0
+
+
+def _host_ram_gb() -> float:
+    """返回主机物理内存总量（GB）；探测失败返回 0（调用方按"未知"保守保留基线）。"""
+    try:
+        import psutil
+
+        return psutil.virtual_memory().total / (1024 ** 3)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 class StrataProcessManager:
@@ -368,17 +419,17 @@ class StrataProcessManager:
         cfg_json = self.config.model_config_json(tag)
         if not cfg_json.exists():
             self._logger.info(
-                "A 段 prepare：配置 json 不存在，调用官方 setup.py（family=%s, model=%s, ctx=%s）",
+                "A 段 prepare：配置 json 不存在，调用官方 setup.py（family=%s, model=%s, ctx=%s，全特性基线）",
                 family, model, ctx,
             )
-            await asyncio.to_thread(
-                self._run_setup, family, model, ctx, vision, self._internal_port
-            )
+            await asyncio.to_thread(self._run_setup, ctx, self._internal_port)
         else:
             self._logger.info("A 段 prepare：复用已有配置 json %s", cfg_json)
 
-        # 4) 把本次请求的 ctx / port / spec 落到配置 json（引擎真实参数在 json 的 args 里）
-        self._patch_model_config(cfg_json, ctx=ctx, port=self._internal_port, spec=spec)
+        # 4) 把本次请求的 ctx / port / spec / vision 落到配置 json（引擎真实参数在 json 的 args 里）
+        self._patch_model_config(
+            cfg_json, ctx=ctx, port=self._internal_port, spec=spec, vision=vision
+        )
 
         # 5) B 段（serve）：启动真实 HTTP 服务 serve/server.py（内部派生 strata.exe）
         cmd = [
@@ -400,10 +451,10 @@ class StrataProcessManager:
             mode_name, ctx, spec, vision,
         )
 
-        # 7) Popen（隐藏窗口 + 合并输出）
+        # 7) Popen（隐藏窗口 + 合并输出；0.2.16+ 布局 cwd=terminal/，旧布局 cwd=<src>）
         self._process = subprocess.Popen(
             cmd,
-            cwd=str(self.config.strata_src_dir),
+            cwd=str(self.config.install_home),
             stdout=self._log_file_handle,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -530,7 +581,7 @@ class StrataProcessManager:
             raise RuntimeError(f"无法回滚：未知模式 {old_mode}")
         await self.start(
             mode_name=old_mode,
-            ctx=int(mode_def.get("ctx", 131072)),
+            ctx=self.config.resolve_variant_ctx(old_mode, mode_def),
             spec=self.config.spec if mode_def.get("mtp") else 0,
             vision=bool(mode_def.get("vision", False)),
             device=device,
@@ -539,7 +590,10 @@ class StrataProcessManager:
     # ===== A 段：源码准备（官方 setup.py 装引擎 + 打包 + 写配置）=====
 
     def _validate_source(self) -> None:
-        """校验 Strata 源码脚本（setup.py / serve/server.py）存在。"""
+        """校验 Strata 源码脚本（setup.py / serve/server.py）存在。
+
+        兼容两种源码布局：0.2.16+（``<src>/terminal/``）与旧布局（``<src>/``）。
+        """
         missing: list[str] = []
         if not self.config.setup_script.exists():
             missing.append(str(self.config.setup_script))
@@ -549,7 +603,8 @@ class StrataProcessManager:
             raise RuntimeError(
                 "Strata 源码脚本缺失（真实 HTTP 服务与打包器都在源码里）：\n  "
                 + "\n  ".join(missing)
-                + f"\n  · 期望源码目录：{self.config.strata_src_dir}\n"
+                + f"\n  · 期望源码目录：{self.config.strata_src_dir}"
+                + "（0.2.16+ 布局应为 <src>/terminal/setup.py 与 <src>/terminal/serve/server.py）\n"
                 "  · 请到引擎详情页 → 模型管理 → 下载 Strata 源码，"
                 "或手动放置后重试（官方仓库：https://github.com/Niko1221/Strata）"
             )
@@ -558,21 +613,23 @@ class StrataProcessManager:
     def _mode_to_model(mode_name: str) -> tuple[str, str, str, bool, bool]:
         """模式名 → (family, model, tag, mtp, vision)。
 
-        - family : setup.py 的 ``--family``（main→qwen，coder→coder）
-        - model  : setup.py 的 ``--model``（量化档键，如 IQ2_XS）
-        - tag    : setup.py 的标签（``fam["tag"] + model``）；配置 json = ``strata-<tag>.json``
+        - family : setup.py 的 ``--family``（Qwen4 → qwen4-35b-a3b）
+        - model  : setup.py 的 ``--model``（原生 .strata 档位 Compact）
+        - tag    : setup.py run_tag（qwen4-35b-a3b-Compact）；
+                   配置 json = ``strata-<tag.lower()>.json``
         """
-        from .schemas import get_mode
+        from .schemas import QWEN4_FAMILY, QWEN4_MODEL, QWEN4_TAG, get_mode
 
         md = get_mode(mode_name)
         if not md:
             raise RuntimeError(f"未知模式（schemas.MODES 中不存在）: {mode_name}")
-        family = "coder" if md.get("family") == "coder" else "qwen"
-        model = str(md.get("quant_key") or "").strip()
-        if not model:
-            raise RuntimeError(f"模式 {mode_name} 未声明 quant_key，无法映射 Strata 量化档")
-        prefix = "coder-" if family == "coder" else ""
-        return family, model, f"{prefix}{model}", bool(md.get("mtp")), bool(md.get("vision"))
+        return (
+            QWEN4_FAMILY,
+            QWEN4_MODEL,
+            QWEN4_TAG,
+            bool(md.get("mtp")),
+            bool(md.get("vision")),
+        )
 
     def _ensure_strata_python(self) -> str:
         """返回可运行 Strata 脚本的 Python，必要时先创建专用 venv。
@@ -657,35 +714,51 @@ class StrataProcessManager:
                 self._logger.debug("读取 uv_mirrors.yaml 失败：%s", e)
         return ""
 
-    def _run_setup(self, family: str, model: str, ctx: int, vision: bool, port: int) -> None:
+    def _run_setup(self, ctx: int, port: int) -> None:
         """调用 Strata 官方 setup.py 完成安装与打包（``--no-start``，幂等）。
 
+        Qwen4-35B-A3B 固定生成**全特性基线**（Compact 权重 + PLE Q4 + MTP on +
+        thinking on + vision yes）：4 个模式共用同一份模型与同一配置 json，
+        各模式差异（ctx / MTP / vision）全部交给 ``_patch_model_config`` 从
+        ``.baseline`` 派生，避免首次以 fast/compact 生成基线后再也打不开 vision/MTP。
+
         这一步产出：
-            - ``<src>/engine-cuda12/strata.exe``（本地 zip 安装，不联网下载二进制）
-            - ``<data>/packs/<tag>/``（iq_pack 索引 + tokenizer）
-            - ``<src>/strata-<tag>.json``（引擎真实运行配置）
+            - ``component:strata-q4-lite`` 引擎组件（0.2.46+ 由签名源拉取，已存在则复用）
+            - ``<data>/packs/qwen4-35b-a3b/``（main pack + mtp + vision 转换产物）
+            - ``<data>/packs/qwen4-35b-a3b-compact/tokenizer/``
+            - ``<src>/terminal/strata-qwen4-35b-a3b-compact.json``（引擎真实运行配置）
 
         Raises:
             RuntimeError: setup 失败/超时（含最近输出）
         """
+        from .schemas import QWEN4_FAMILY, QWEN4_MODEL
+
         cmd = [
             self._ensure_strata_python(),
             str(self.config.setup_script),
-            "--family", family,
-            "--model", model,
+            "--family", QWEN4_FAMILY,
+            "--model", QWEN4_MODEL,
             "--context", str(int(ctx)),
             "--kv", "int8",
-            "--vision", "yes" if vision else "no",
+            "--ple", "q4",
+            "--mtp", "on",
+            "--thinking", "on",
+            "--effort", "high",
+            "--vision", "yes",
             "--data-dir", str(self.config.strata_data_dir),
             "--gguf-dir", str(self.config.model_dir),
             "--cuda", str(int(self.config.strata_toolkit)),
-            "--prebuilt", str(self.config.strata_prebuilt_dir),
             "--port", str(int(port)),
             "--host", "127.0.0.1",
             "--yes",
             "--no-start",
             "--no-browser",
         ]
+        # 旧布局用本地预构建 zip（--prebuilt <目录>）；0.2.16+ 默认复用
+        # terminal/engine-cuda12/ 已装引擎（或按官方 feed 下载），仅显式设置了
+        # STRATA_PREBUILT_DIR 时才透传 --prebuilt（本地 zip 旧产物可能低于 MIN_ENGINE 被拒）
+        if not self.config.is_terminal_layout or os.environ.get("STRATA_PREBUILT_DIR"):
+            cmd += ["--prebuilt", str(self.config.strata_prebuilt_dir)]
         env = dict(os.environ)
         # MTP 抓取走镜像（huggingface.co 直连不可达，仅 hf-mirror 可用）
         env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
@@ -702,7 +775,7 @@ class StrataProcessManager:
         self._logger.info("调用 Strata setup.py（可能耗时数分钟）：%s", " ".join(cmd))
         try:
             proc = subprocess.run(
-                cmd, cwd=str(self.config.strata_src_dir), env=env,
+                cmd, cwd=str(self.config.install_home), env=env,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=self.config.prepare_timeout,
                 creationflags=_get_creation_flags(),
@@ -721,24 +794,36 @@ class StrataProcessManager:
             )
         self._logger.info("Strata setup.py 完成（exit code=0）\n最近输出：\n%s", tail)
 
-    def _patch_model_config(self, cfg_json: Path, ctx: int, port: int, spec: int) -> None:
-        """把本次的 ctx / port / spec 落进 setup.py 生成的配置 json（原子写）。
+    def _patch_model_config(
+        self,
+        cfg_json: Path,
+        ctx: int,
+        port: int,
+        spec: int,
+        vision: bool = True,
+    ) -> None:
+        """把本次的 ctx / port / spec / vision / kv-resident 落进 setup.py 生成的配置 json（原子写）。
 
         - ``port``：serve 监听端口
         - ``args`` 里的 ``--max-context``：上下文长度
-        - ``spec`` > 0：写入 MTP 投机深度
-        - ``spec`` == 0：只移除 ``--mtp``（关闭 MTP 草稿头），**保留** ``--spec``/``--spec-min-p``
+        - ``spec`` > 0：写入 MTP 投机深度；Qwen4 同时确保 ``qwen4_mtp_mode="on"``
+        - ``spec`` == 0：只移除 ``--mtp``（关闭 MTP 草稿头），**保留** ``--spec``/``--spec-min-p``；
+          Qwen4 额外写 ``qwen4_mtp_mode="off"``（serve 的 qwen4_kind 会自动找回
+          ``<pack>/mtp/rt`` 草稿目录，不显式 off 会无法关闭 MTP）
+        - ``vision`` == False：移除 ``--vision`` 与 json 的 ``vision`` 段
+          （0.1.97 ``serve/server.py`` 见 ``vision`` 段而 args 无 ``--vision`` 会自动补回）
+        - ``--kv-resident``：仅 ``ctx >= 64K`` 且主机 RAM >= 48GB 时保留（写 32768），否则移除
+          （Qwen4 主路线用 ``--kv-grow``、无 ``--kv-resident``，此段为 no-op）
 
         ⚠️ 为什么 spec==0 不能删 ``--spec``：
             ``--spec`` 与 ``--mtp`` 是两件事。``--mtp`` 是独立的 MTP 草稿模型；
             而 ``--spec T (T>=2)`` 是「原生 IQ pack」多 token 解码内核的**硬性要求**
             （strata.exe 实测：删掉 ``--spec`` 直接 exit code 2，报
             ``... is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK``）。
-            setup.py 默认一律写 ``--spec 4 --spec-min-p 0.5``，本函数不应对其做减法。
+            setup.py 默认一律写 ``--spec 2``（Qwen4），本函数不应对其做减法。
 
         基线（baseline）：
-            多个模式可能**共用同一个 json**（``strata/balanced``、``strata/long``、
-            ``strata/compact`` 都是 IQ2_XS → 同一个 ``strata-iq2_xs.json``）。
+            4 个模式**共用同一个 json**（``strata-qwen4-35b-a3b-compact.json``）。
             若直接在（已被上一次 patch 改过的）json 上继续增删，模式之间会互相污染
             （实测：long 删掉 ``--mtp`` 后，balanced 再启动就再也拿不回 MTP）。
             因此首次调用时把 setup.py 原始产物留一份 ``<json>.baseline``，
@@ -751,6 +836,11 @@ class StrataProcessManager:
         data = json.loads(base.read_text(encoding="utf-8-sig"))
         data["port"] = int(port)
         args: list[str] = list(data.get("args") or [])
+        is_qwen4 = (
+            str(data.get("model_name", "")).startswith("qwen4")
+            or "qwen4_mtp" in data
+            or "qwen4_mtp_mode" in data
+        )
 
         if "--max-context" in args[:-1]:
             args[args.index("--max-context") + 1] = str(int(ctx))
@@ -762,15 +852,30 @@ class StrataProcessManager:
                 i = args.index(flag)
                 del args[i:i + 2]
 
+        def _drop_flag(flag: str) -> None:
+            """移除开关：无值（后接另一个 --flag）或带单个值（如 --vision <path>）。"""
+            while flag in args:
+                i = args.index(flag)
+                end = i + 1
+                if end < len(args) and not str(args[end]).startswith("--"):
+                    end += 1
+                del args[i:end]
+
         if spec and spec > 0:
             if "--spec" in args[:-1]:
                 args[args.index("--spec") + 1] = str(int(spec))
             else:
                 args += ["--spec", str(int(spec))]
+            # Qwen4：MTP 通过 qwen4_mtp/qwen4_mtp_mode 控制（基线带 --mtp on）
+            if is_qwen4 and data.get("qwen4_mtp"):
+                data["qwen4_mtp_mode"] = "on"
         else:
             # spec == 0：关闭 MTP 草稿头，但保留 --spec / --spec-min-p
             # （原生 IQ pack 要求 --spec T >= 2，删掉会导致 strata.exe exit code 2）
             _drop("--mtp")
+            if is_qwen4:
+                # 必须显式 off：serve/qwen4_kind 见 pack 旁存在 mtp/rt 会自动补回 --mtp
+                data["qwen4_mtp_mode"] = "off"
             # 兜底：万一 json 里没有 --spec（或值非法），补一个满足 IQ pack 下限的值
             cur = None
             if "--spec" in args[:-1]:
@@ -784,13 +889,31 @@ class StrataProcessManager:
                 else:
                     args += ["--spec", "2"]
 
+        # 按模式重放 vision（非 vision 档去掉开关 + vision 段，防止 serve 自动补回）
+        if not vision:
+            _drop_flag("--vision")
+            data.pop("vision", None)
+
+        # 按模式重放 --kv-resident（仅大上下文 + 足够 RAM 时保留）
+        kv_resident: Optional[int] = None
+        ram_gb = _host_ram_gb()
+        ram_ok = ram_gb <= 0 or ram_gb >= KV_RESIDENT_MIN_RAM_GB
+        if ctx >= KV_RESIDENT_MIN_CTX and ram_ok:
+            if "--kv-resident" in args[:-1]:
+                args[args.index("--kv-resident") + 1] = str(KV_RESIDENT_VALUE)
+                kv_resident = KV_RESIDENT_VALUE
+        else:
+            _drop("--kv-resident")
+
         data["args"] = args
         tmp = cfg_json.with_suffix(cfg_json.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, cfg_json)
         self._logger.info(
-            "已落配置：%s（port=%s, max-context=%s, spec=%s）",
-            cfg_json.name, port, ctx, spec,
+            "已落配置：%s（port=%s, max-context=%s, spec=%s, vision=%s, kv-resident=%s%s）",
+            cfg_json.name, port, ctx, spec, vision,
+            kv_resident if kv_resident is not None else "off",
+            f", qwen4_mtp_mode={data.get('qwen4_mtp_mode')}" if is_qwen4 else "",
         )
 
     # ===== 健康检查 / 日志 =====

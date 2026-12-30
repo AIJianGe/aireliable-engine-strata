@@ -20,9 +20,9 @@ capabilities:
 type: llm
 
 paradigm: integrated
-sdk_version: ">=0.2.14.8"
+sdk_version: ">=0.3.0"
 engine_uid: aireliable://strata/llm/strata_llm
-engine_version: "0.1.45"
+engine_version: "1.0.0"
 
 deployment:
     mode: local
@@ -33,9 +33,10 @@ deployment:
         env:
             STRATA_BINS_DIR: "D:/myProInstallDir/VLLM/strata/strata-bins"
             STRATA_DATA_DIR: "D:/myProInstallDir/VLLM/strata/data"
+            STRATA_SRC_DIR: "D:/myProInstallDir/VLLM/strata/_src/Strata-0.2.46"
             STRATA_INTERNAL_PORT_START: "8100"
             STRATA_INTERNAL_PORT_END: "8200"
-            STRATA_SPEC: "4"
+            STRATA_SPEC: "2"
     remote_config:
         url: ""
         auth_token: ""

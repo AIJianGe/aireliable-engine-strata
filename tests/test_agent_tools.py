@@ -255,15 +255,14 @@ async def test_infer_reasoning_goes_to_extra(engine, monkeypatch):
 # ===== _recommend 显存分层 =====
 
 @pytest.mark.parametrize("ram,vram,expected", [
-    (64, 24, "strata/quality"),
-    (64, 16, "strata/quality"),   # vram≥16 且 ram≥60 → quality
-    (64, 15, "strata/balanced"),  # vram 15 < 16 → balanced
+    (64, 24, "strata/balanced"),
+    (64, 16, "strata/balanced"),
     (48, 12, "strata/balanced"),
-    (64, 12, "strata/balanced"),
-    (32, 12, "strata/coder"),
-    (32, 8, "strata/coder"),
-    (64, 6, "strata/fast"),      # RAM 够、显存 <8
-    (24, 6, "strata/compact"),   # RAM 也不够
+    (32, 12, "strata/balanced"),   # vram≥12 且 ram≥32 → balanced
+    (31, 12, "strata/compact"),    # ram < 32
+    (32, 8, "strata/compact"),     # vram < 12
+    (64, 6, "strata/compact"),     # 显存不够即使 RAM 很大也不推荐 balanced
+    (24, 6, "strata/compact"),
 ])
 def test_recommend_layering(engine, ram, vram, expected):
     engine._hardware = {"probe_ok": True, "ram_total_gb": ram, "vram_total_gb": vram}
@@ -290,36 +289,33 @@ def test_recommend_low_vram_note(engine, vram, has_note):
 
 # ===== 低显存 ⚠️ 字段（任务 62 · T2.4 / T3.2）=====
 
-def test_low_vram_note_only_declared_for_low_tier():
-    """仅「低显存档」（coder 8GB）在 MODES 中声明 low_vram_note，其余为 None。"""
-    coder = next(m for m in MODES if m["name"] == "strata/coder")
-    assert coder.get("low_vram_note"), "coder 档应声明低显存提示"
-    assert all(
-        m.get("low_vram_note") is None
-        for m in MODES if m["name"] != "strata/coder"
-    )
+def test_qwen4_modes_are_four_and_no_static_low_vram_note():
+    """Qwen4 精简为 4 模式，且 MODES 不再声明静态 low_vram_note（由 _recommend_note 动态生成）。"""
+    names = [m["name"] for m in MODES]
+    assert names == ["strata/fast", "strata/balanced", "strata/compact", "strata/long"]
+    assert all(m.get("low_vram_note") is None for m in MODES)
 
 
 def test_strata_variant_info_low_vram_note_roundtrip():
     """StrataVariantInfo 扩展字段 low_vram_note 序列化保留（/capabilities 契约）。"""
     v = StrataVariantInfo(
-        name="strata/coder", base_model="Qwen3.8-Flash-Next-Coder",
-        precision="IQ1_M", loader="strata",
-        vram_required="8GB", ram_required_gb=32,
-        low_vram_note="⚠️ 低显存档",
+        name="strata/compact", base_model="Qwen4-35B-A3B",
+        precision="Compact", loader="strata",
+        vram_required="12GB", ram_required_gb=32,
+        low_vram_note="⚠️ 低显存提示",
     )
-    assert v.model_dump()["low_vram_note"] == "⚠️ 低显存档"
+    assert v.model_dump()["low_vram_note"] == "⚠️ 低显存提示"
     v2 = StrataVariantInfo(
-        name="strata/fast", base_model="Qwen3.8-Flash-Next",
-        precision="Q2_0", loader="strata", vram_required="12GB",
+        name="strata/fast", base_model="Qwen4-35B-A3B",
+        precision="Compact", loader="strata", vram_required="12GB",
     )
     assert v2.model_dump()["low_vram_note"] is None
 
 
 def test_model_scanner_passes_low_vram_note():
-    """ModelScanner._build_variant_info 原样透传 MODES 的 low_vram_note。"""
-    coder_def = next(m for m in MODES if m["name"] == "strata/coder")
-    info = ModelScanner._build_variant_info(None, coder_def, True)
-    assert info.low_vram_note == coder_def["low_vram_note"]
+    """ModelScanner._build_variant_info 原样透传模式定义中的 low_vram_note。"""
     fast_def = next(m for m in MODES if m["name"] == "strata/fast")
+    with_note = {**fast_def, "low_vram_note": "⚠️ 低显存提示"}
+    info = ModelScanner._build_variant_info(None, with_note, True)
+    assert info.low_vram_note == "⚠️ 低显存提示"
     assert ModelScanner._build_variant_info(None, fast_def, True).low_vram_note is None

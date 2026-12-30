@@ -41,7 +41,7 @@
 ⚠️ 关键契约（详见 __init__.py 与 ANALYSIS-TASKS/61-*）：
     1. load() 只校验不下载；启动失败须抛含「缺失清单 + 路径 + 仓库 + 下载指引」的错
     2. 推理失败**必须真实发 stage=error 帧**（R25：见 engine._infer_impl）
-    3. --expert-cache 锁 auto（R17）；MTP spec 默认 4（R19）
+    3. --expert-cache 锁 auto（R17）；Qwen4 主路线 --spec 默认 2（R19）
     4. 音色管理（data/voice_library.db / data/voices/）零触碰
 """
 
@@ -355,7 +355,7 @@ async def hardware() -> dict:
 async def mode_switch(request: Request) -> dict:
     """冷切换模式。
 
-    请求体：``{"mode": "strata/quality"}``（必填）
+    请求体：``{"mode": "strata/balanced"}``（必填）
     切换时需重启引擎子进程（冷切换），失败自动回滚到旧模式。
     """
     try:

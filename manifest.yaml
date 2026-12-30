@@ -4,7 +4,7 @@ engine_version: 1.0.0
 aireliable_compat: '>=0.0.16'
 uv_env_name: llm-strata
 export_mode: source
-description: Strata LLM 推理引擎（Qwen3.8-Flash-Next 125B MoE，GGUF 分片，6 命名模式）
+description: Strata LLM 推理引擎（底层模型 Qwen4-35B-A3B，主权重 Qwen4-35B-A3B-Compact.strata + PLE Q4，4 个运行档）
 engine_uid: aireliable://strata/llm/strata_llm
 paradigm: integrated
 sdk_version: '>=0.3.0'
@@ -19,19 +19,12 @@ third_party_references:
     author: Niko1221
     github: https://github.com/Niko1221/Strata
     license: MIT
-    description: 外部推理二进制（strata.exe / strata-vision.exe）与 WebUI 设计资产
-  - name: Qwen3.8-Flash-Next GSQ-RCO GGUF
-    author: ISTA-DASLab
-    github: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
+    description: 外部推理二进制/引擎组件（strata / strata-q4-lite）与 WebUI 设计资产
+  - name: Qwen4-35B-A3B-Strata
+    author: strata-engine
+    github: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata
     license: Apache-2.0
-    description: 主家族 GGUF 分片（Q2_0 / IQ2_XS / IQ3_XXS）+ mmproj
-    # 注：MTP draft 层不是可下载资产，由 Strata setup.py 从 Qwen BF16 checkpoint
-    #     抽取构建到运行时数据目录（<data_dir>/mtp/），故不在 model_files 中登记
-  - name: Qwen3.8-Flash-Next Coder GSQ-RCO GGUF
-    author: ISTA-DASLab
-    github: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
-    license: Apache-2.0
-    description: 编程家族 GGUF 分片（IQ1_M）
+    description: Qwen4-35B-A3B 官方原生 .strata Compact 档 + PLE Q4 + MTP + Vision + tokenizer
 
 source:
   type: github
@@ -48,13 +41,14 @@ env_config:
   requires_torch: false
   requires_python: '>=3.10,<3.13'
   # 设备策略：声明后平台会注入 AIRELIABLE_DEVICE_POLICY（auto/gpu/gpu+cpu/cpu），
-  # 引擎据此解析设备（config.resolve_device）；gpu+cpu 的层溢出由 strata.exe
-  # 自身 --expert-cache auto 机制处理，Python 层不介入。
+  # 引擎据此解析设备（config.resolve_device）；层溢出由 strata.exe 自身
+  # --expert-cache auto 机制处理，Python 层不介入。
   supports_device_policy: true
   notes: |
-    Strata 是外部二进制包装层，不依赖 torch；GPU 由 strata.exe 自身 CUDA 后端驱动。
-    Turing(sm_75) 不支持 BF16/FP8/FlashAttention-2：MTP 投机解码深度锁 4
-    （STRATA_SPEC 可设 0 关闭以隔离问题），--expert-cache 锁 auto（绝不写死窗口大小）。
+    Strata 是外部二进制包装层，不依赖 torch；GPU 由 strata 引擎自身 CUDA 后端驱动。
+    Qwen4-35B-A3B 使用官方原生 .strata Compact 档 + PLE Q4，主路线 --spec 2
+    （MTP 深度由 serve 规则决定；STRATA_SPEC 可设 0 关闭以隔离问题），
+    --expert-cache 锁 auto（绝不写死窗口大小）。
 
 models:
   model_layout:
@@ -62,334 +56,295 @@ models:
   # 默认模式（★均衡）：BaseEngine._read_default_variant_from_manifest 读取
   default_variant: strata/balanced
 
-  # ===== 6 命名模式（与 engines/strata_llm_7c4f2b91/schemas.py 的 MODES 逐字一致）=====
+  # ===== 4 命名模式（与 engines/strata_llm_7c4f2b91/schemas.py 的 MODES 逐字一致）=====
+  # 四个模式共用同一套模型文件（Compact + PLE Q4 + MTP + Vision + tokenizer），
+  # 差异全部由引擎在启动时对配置做 patch 派生（全特性基线）。
   variants:
     # —— 1. 极速 ——
     - name: strata/fast
       alias:
         - strata-fast
-      base_model: Qwen3.8-Flash-Next
-      precision: Q2_0
+      base_model: Qwen4-35B-A3B
+      precision: Compact
       loader: strata
-      # 真实「显存」需求（非内存）：Strata 官方门槛 12GB+（AI_SETUP.md L45-48）
+      # 官方定位 12–16GB 显存档（Compact 权重）
       vram_required: 12GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
+      path: llm/checkpoints/strata/Qwen4-35B-A3B-Compact.strata
       model_file_ids:
-        - strata-main-q2_0-s1
-        - strata-main-q2_0-s2
+        - strata-qwen4-compact
+        - strata-qwen4-ple-q4
+        - strata-qwen4-mtp
+        - strata-qwen4-vision
+        - strata-qwen4-tokenizer-json
+        - strata-qwen4-tokenizer-config
+        - strata-qwen4-chat-template
+        - strata-qwen4-generation-config
       supports_mmproj: false
       uv_env: envs/llm-strata
       ctx:
-        recommended: 32768
+        recommended: 16384
         min: 8192
-        max: 65536
-      description: 极速档：Q2_0 权重 + 32K 上下文；门槛最低（RAM 48GB / 磁盘约 66GB）
+        max: 32768
+      description: 极速档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），16K 上下文，关闭 MTP/vision；显存/内存占用最低，适合快速短对话
       extra:
         mtp: false
         vision: false
-      ram_required_gb: 48
-      disk_required_gb: 66.4
+      ram_required_gb: 32
+      disk_required_gb: 33.0
 
     # —— 2. 均衡（★默认）——
     - name: strata/balanced
       alias:
         - strata-balanced
         - strata          # 超短别名（32 位输入限制场景）
-      base_model: Qwen3.8-Flash-Next
-      precision: IQ2_XS
+      base_model: Qwen4-35B-A3B
+      precision: Compact
       loader: strata
       vram_required: 12GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
+      path: llm/checkpoints/strata/Qwen4-35B-A3B-Compact.strata
       model_file_ids:
-        - strata-main-iq2_xs-s1
-        - strata-main-iq2_xs-s2
-        - strata-mmproj
+        - strata-qwen4-compact
+        - strata-qwen4-ple-q4
+        - strata-qwen4-mtp
+        - strata-qwen4-vision
+        - strata-qwen4-tokenizer-json
+        - strata-qwen4-tokenizer-config
+        - strata-qwen4-chat-template
+        - strata-qwen4-generation-config
       supports_mmproj: true
       uv_env: envs/llm-strata
       ctx:
         recommended: 131072
         min: 32768
         max: 131072
-      description: 均衡档（★默认）：IQ2_XS 权重 + 128K 上下文 + MTP 加速 + vision（RAM 48GB / 磁盘约 68GB）
+      description: 均衡档（★默认）：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），128K 上下文 + MTP 加速 + vision 多模态
       extra:
         mtp: true
         vision: true
-      ram_required_gb: 48
-      disk_required_gb: 68.0
+      ram_required_gb: 32
+      disk_required_gb: 33.0
 
-    # —— 3. 质量 ——
-    - name: strata/quality
+    # —— 3. 精简 ——
+    - name: strata/compact
       alias:
-        - strata-quality
-      base_model: Qwen3.8-Flash-Next
-      precision: IQ3_XXS
+        - strata-compact
+      base_model: Qwen4-35B-A3B
+      precision: Compact
       loader: strata
-      # 质量档专家更多、CPU 占比更高，VRAM 略高更稳（16GB）
-      vram_required: 16GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      vram_required: 12GB
+      path: llm/checkpoints/strata/Qwen4-35B-A3B-Compact.strata
       model_file_ids:
-        - strata-main-iq3_xxs-s1
-        - strata-main-iq3_xxs-s2
+        - strata-qwen4-compact
+        - strata-qwen4-ple-q4
+        - strata-qwen4-mtp
+        - strata-qwen4-vision
+        - strata-qwen4-tokenizer-json
+        - strata-qwen4-tokenizer-config
+        - strata-qwen4-chat-template
+        - strata-qwen4-generation-config
       supports_mmproj: false
       uv_env: envs/llm-strata
       ctx:
-        recommended: 131072
-        min: 32768
-        max: 131072
-      description: 质量档：IQ3_XXS 权重 + 128K 上下文；质量优先（RAM 60GB / 磁盘约 76GB）
+        recommended: 32768
+        min: 8192
+        max: 65536
+      description: 精简档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），32K 上下文，关闭 MTP/vision；为内存/显存紧张环境降低 KV 占用
       extra:
         mtp: false
         vision: false
-      ram_required_gb: 60
-      disk_required_gb: 75.8
+      ram_required_gb: 32
+      disk_required_gb: 33.0
 
     # —— 4. 长文 ——
     - name: strata/long
       alias:
         - strata-long
-      base_model: Qwen3.8-Flash-Next
-      precision: IQ2_XS
+      base_model: Qwen4-35B-A3B
+      precision: Compact
       loader: strata
-      # 256K 档：KV 流式（--kv-resident 32768）→ KV 主体在 RAM，显存只需 12GB
       vram_required: 12GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
+      path: llm/checkpoints/strata/Qwen4-35B-A3B-Compact.strata
       model_file_ids:
-        - strata-main-iq2_xs-s1
-        - strata-main-iq2_xs-s2
+        - strata-qwen4-compact
+        - strata-qwen4-ple-q4
+        - strata-qwen4-mtp
+        - strata-qwen4-vision
+        - strata-qwen4-tokenizer-json
+        - strata-qwen4-tokenizer-config
+        - strata-qwen4-chat-template
+        - strata-qwen4-generation-config
       supports_mmproj: false
       uv_env: envs/llm-strata
       ctx:
         recommended: 262144
         min: 131072
-        max: 262144
-      description: 长文档档：IQ2_XS 权重 + 256K 上下文；长文本处理（RAM 48GB / 磁盘约 68GB）
-      extra:
-        mtp: false
-        vision: false
-      ram_required_gb: 48
-      disk_required_gb: 68.0
-
-    # —— 5. 编程 ——
-    - name: strata/coder
-      alias:
-        - strata-coder
-      base_model: Qwen3.8-Flash-Next-Coder
-      precision: IQ1_M
-      loader: strata
-      # 6-12GB 卡的现实落点（IQ1_M 专家数减半，官方：「72% 专家读命中 12GB 卡」）
-      vram_required: 8GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-      model_file_ids:
-        - strata-coder-iq1_m-s1
-        - strata-coder-iq1_m-s2
-      supports_mmproj: false
-      uv_env: envs/llm-strata
-      ctx:
-        recommended: 32768
-        min: 8192
-        max: 65536
-      description: 编程档：Coder 家族 IQ1_M 权重 + 32K 上下文；代码生成（RAM 32GB / 磁盘约 58GB）
+        max: 1048576
+      description: 长文档档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），256K 上下文，关闭 MTP/vision；长文本/整本资料处理
       extra:
         mtp: false
         vision: false
       ram_required_gb: 32
-      disk_required_gb: 58.4
-      # 低显存 ⚠️ 提示（T3.2）：仅「低显存档」声明，供 UI 渲染徽标
-      low_vram_note: "⚠️ 低显存档（8GB；6GB 级为实验性）：需 RAM ≥32GB + NVMe SSD，显存不足时专家层落盘、速度显著变慢，不承诺速度。"
+      disk_required_gb: 33.0
 
-    # —— 6. 精简 ——
-    - name: strata/compact
-      alias:
-        - strata-compact
-      base_model: Qwen3.8-Flash-Next
-      precision: IQ2_XS
-      loader: strata
-      vram_required: 12GB
-      path: llm/checkpoints/strata/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
-      model_file_ids:
-        - strata-main-iq2_xs-s1
-        - strata-main-iq2_xs-s2
-      supports_mmproj: false
-      uv_env: envs/llm-strata
-      ctx:
-        recommended: 32768
-        min: 8192
-        max: 65536
-      description: 精简档：IQ2_XS 权重（低内存模式）+ 32K 上下文；为内存紧张环境降 KV 占用
-      extra:
-        mtp: false
-        vision: false
-      ram_required_gb: 48
-      disk_required_gb: 68.0
-
-  # ===== 模型文件（GGUF 分片 + mmproj）=====
+  # ===== 模型文件（Qwen4-35B-A3B Compact + PLE Q4 + MTP + Vision + tokenizer）=====
   # ⚠️ model_file_ids 的并集必须 == 本列表的 id 集合（project-rules §二.1）
-  # ⚠️ size_bytes 一律为 0（TODO(实测)）：本轮未下载（68–84GB），
-  #    待 T5.2 经 HF API 校准后再回填真实字节数，不写死假值
+  # ⚠️ 本地 filename 必须与 Strata setup.py --gguf-dir 要求的文件名逐字一致；
+  #    远端文件名不同者在 source.filename 中声明
   model_files:
-    # —— 主家族 · Q2_0 分片（极速）——
-    - id: strata-main-q2_0-s1
+    # —— 主权重：官方原生 .strata Compact 档 ——
+    - id: strata-qwen4-compact
       role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
+      filename: Qwen4-35B-A3B-Compact.strata
       target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: Q2_0
-      format: gguf
-      exclusive_group: strata-gguf
+      size_bytes: 15262613504
+      precision: Compact
+      format: strata
       required_for:
         - strata/fast
+        - strata/balanced
+        - strata/compact
+        - strata/long
       source:
         type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
-      description: Qwen3.8-Flash-Next Q2_0 分片 1/2（极速档）
-    - id: strata-main-q2_0-s2
-      role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: Qwen4-35B-A3B-Compact-v3.strata
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Compact-v3.strata
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Compact-v3.strata
+      description: Qwen4-35B-A3B 原生 .strata Compact 主权重（远端名 -v3.strata，本地按 setup 要求命名）
+
+    # —— PLE 词表 Q4 ——
+    - id: strata-qwen4-ple-q4
+      role: weights
+      filename: Qwen4-35B-A3B-PLE-Q4.gguf
       target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: Q2_0
+      size_bytes: 11520226288
+      precision: Q4
       format: gguf
-      exclusive_group: strata-gguf
       required_for:
         - strata/fast
-      source:
-        type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf
-      description: Qwen3.8-Flash-Next Q2_0 分片 2/2（极速档）
-
-    # —— 主家族 · IQ2_XS 分片（均衡 / 长文 / 精简共用）——
-    - id: strata-main-iq2_xs-s1
-      role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
-      target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ2_XS
-      format: gguf
-      exclusive_group: strata-gguf
-      required_for:
         - strata/balanced
-        - strata/long
         - strata/compact
+        - strata/long
       source:
         type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
-      description: Qwen3.8-Flash-Next IQ2_XS 分片 1/2（均衡/长文/精简档共用）
-    - id: strata-main-iq2_xs-s2
-      role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: Qwen4-35B-A3B-PLE-Q4.gguf
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q4.gguf
+      description: Qwen4-35B-A3B PLE 词表（Q4 量化，11.52GB）
+
+    # —— MTP 投机解码草稿层 ——
+    - id: strata-qwen4-mtp
+      role: weights
+      filename: Qwen4-35B-A3B-MTP.strata
       target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ2_XS
-      format: gguf
-      exclusive_group: strata-gguf
+      size_bytes: 375226368
+      precision: PTQ
+      format: strata
       required_for:
+        - strata/fast
         - strata/balanced
-        - strata/long
         - strata/compact
+        - strata/long
       source:
         type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf
-      description: Qwen3.8-Flash-Next IQ2_XS 分片 2/2（均衡/长文/精简档共用）
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata
+      description: Qwen4-35B-A3B MTP 草稿层（PTQ 包，本地按 setup 要求命名）
 
-    # —— 主家族 · IQ3_XXS 分片（质量）——
-    - id: strata-main-iq3_xxs-s1
-      role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-      target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ3_XXS
-      format: gguf
-      exclusive_group: strata-gguf
-      required_for:
-        - strata/quality
-      source:
-        type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-      description: Qwen3.8-Flash-Next IQ3_XXS 分片 1/2（质量档）
-    - id: strata-main-iq3_xxs-s2
-      role: main
-      filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-      target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ3_XXS
-      format: gguf
-      exclusive_group: strata-gguf
-      required_for:
-        - strata/quality
-      source:
-        type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-      description: Qwen3.8-Flash-Next IQ3_XXS 分片 2/2（质量档）
-
-    # —— Coder 家族 · IQ1_M 分片（编程）——
-    - id: strata-coder-iq1_m-s1
-      role: main
-      filename: Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-      target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ1_M
-      format: gguf
-      exclusive_group: strata-gguf
-      required_for:
-        - strata/coder
-      source:
-        type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
-        filename: Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-      description: Qwen3.8-Flash-Next-Coder IQ1_M 分片 1/2（编程档）
-    - id: strata-coder-iq1_m-s2
-      role: main
-      filename: Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00002-of-00002.gguf
-      target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: IQ1_M
-      format: gguf
-      exclusive_group: strata-gguf
-      required_for:
-        - strata/coder
-      source:
-        type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF
-        filename: Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00002-of-00002.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00002-of-00002.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/resolve/main/IQ1_M/Qwen3.8-Flash-Next-Coder-GSQ-RCO-IQ1_M-00002-of-00002.gguf
-      description: Qwen3.8-Flash-Next-Coder IQ1_M 分片 2/2（编程档）
-
-    # —— mmproj（均衡档 vision 专用）——
-    - id: strata-mmproj
+    # —— Vision 多模态权重 ——
+    - id: strata-qwen4-vision
       role: mmproj
-      filename: mmproj-Qwen3.8-Flash-Next-BF16.gguf
+      filename: Qwen4-35B-A3B-Vision.strata
       target_dir: llm/checkpoints/strata/
-      size_bytes: 0                     # TODO(实测)
-      precision: bf16
-      format: gguf
-      exclusive_group: strata-mmproj
+      size_bytes: 893190144
+      precision: BF16
+      format: strata
       required_for:
+        - strata/fast
         - strata/balanced
+        - strata/compact
+        - strata/long
       source:
         type: huggingface
-        repo_id: ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
-        filename: mmproj-Qwen3.8-Flash-Next-BF16.gguf
-        url: https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/mmproj-Qwen3.8-Flash-Next-BF16.gguf
-        mirror_url: https://hf-mirror.com/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/mmproj-Qwen3.8-Flash-Next-BF16.gguf
-      description: 多模态投影 mmproj（均衡档 vision 使用；TODO(实测) 文件名/体积）
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: Qwen4-35B-A3B-Vision.strata
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Vision.strata
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-Vision.strata
+      description: Qwen4-35B-A3B Vision 多模态权重（均衡档 vision 使用，setup 需存在）
+
+    # —— tokenizer（setup 要求位于模型目录 tokenizer/ 子目录）——
+    - id: strata-qwen4-tokenizer-json
+      role: tokenizer
+      filename: tokenizer.json
+      target_dir: llm/checkpoints/strata/tokenizer/
+      size_bytes: 13305274
+      format: tokenizer
+      required_for:
+        - strata/fast
+        - strata/balanced
+        - strata/compact
+        - strata/long
+      source:
+        type: huggingface
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: tokenizer/tokenizer.json
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer.json
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer.json
+      description: Qwen4 tokenizer 词表（setup 要求 tokenizer/ 子目录）
+    - id: strata-qwen4-tokenizer-config
+      role: tokenizer
+      filename: tokenizer_config.json
+      target_dir: llm/checkpoints/strata/tokenizer/
+      size_bytes: 8645
+      format: tokenizer
+      required_for:
+        - strata/fast
+        - strata/balanced
+        - strata/compact
+        - strata/long
+      source:
+        type: huggingface
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: tokenizer/tokenizer_config.json
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer_config.json
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/tokenizer_config.json
+      description: Qwen4 tokenizer 配置（setup 要求 tokenizer/ 子目录）
+    - id: strata-qwen4-chat-template
+      role: tokenizer
+      filename: chat_template.jinja
+      target_dir: llm/checkpoints/strata/tokenizer/
+      size_bytes: 11897
+      format: tokenizer
+      required_for:
+        - strata/fast
+        - strata/balanced
+        - strata/compact
+        - strata/long
+      source:
+        type: huggingface
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: tokenizer/chat_template.jinja
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/chat_template.jinja
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/chat_template.jinja
+      description: Qwen4 chat_template（setup 要求 tokenizer/ 子目录）
+    - id: strata-qwen4-generation-config
+      role: tokenizer
+      filename: generation_config.json
+      target_dir: llm/checkpoints/strata/tokenizer/
+      size_bytes: 201
+      format: tokenizer
+      required_for:
+        - strata/fast
+        - strata/balanced
+        - strata/compact
+        - strata/long
+      source:
+        type: huggingface
+        repo_id: strata-engine/Qwen4-35B-A3B-Strata
+        filename: tokenizer/generation_config.json
+        url: https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/generation_config.json
+        mirror_url: https://hf-mirror.com/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/tokenizer/generation_config.json
+      description: Qwen4 generation_config（setup 要求 tokenizer/ 子目录）

@@ -38,6 +38,24 @@ def test_variant_names_match_modes():
     assert [v["name"] for v in models["variants"]] == [m["name"] for m in MODES]
 
 
+def test_variant_ctx_matches_modes():
+    """任务 103 / §二.0.2：manifest ctx 三值必须与引擎 schemas.MODES 一致。"""
+    models = _manifest()["models"]
+    by_name = {v["name"]: v for v in models["variants"]}
+    for mode in MODES:
+        ctx = by_name[mode["name"]].get("ctx") or {}
+        assert ctx.get("recommended") == mode["ctx"]
+        assert ctx.get("min") == mode["ctx_min"]
+        assert ctx.get("max") == mode["ctx_max"]
+        assert ctx["min"] <= ctx["recommended"] <= ctx["max"]
+
+
+def test_supports_ctx_override_not_disabled():
+    """Strata 已接入 ctx 覆盖，不得声明 supports_ctx_override: false。"""
+    env_config = _manifest().get("env_config") or {}
+    assert env_config.get("supports_ctx_override", True) is not False
+
+
 def test_variant_model_file_ids_are_declared():
     """每个 variant 引用的 id 必须都在 model_files 中声明。"""
     models = _manifest()["models"]

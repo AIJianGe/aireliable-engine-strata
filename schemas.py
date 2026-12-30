@@ -1,20 +1,20 @@
-"""Strata LLM 引擎 Pydantic 数据模型 + 6 模式矩阵。
+"""Strata LLM 引擎 Pydantic 数据模型 + 4 模式矩阵（Qwen4-35B-A3B）。
 
-扩展 SDK 的 ``VariantInfo`` / ``InferRequest.inputs``，定义 chats 引擎专属字段。
+扩展 SDK 的 ``VariantInfo`` / ``InferRequest.inputs``，定义 chat 引擎专属字段。
 
-variant = 命名模式（6 个，每个模式固定「量化档 + 上下文长度 + 是否含 MTP/vision」）：
+variant = 命名模式（4 个，共用官方原生 `.strata` Compact 档 + PLE Q4 权重，
+每个模式固定「上下文长度 + 是否含 MTP/vision」）：
 
-    | variant             | 模式 | 量化     | ctx     | MTP | vision | RAM  | 磁盘  |
-    |---------------------|------|----------|---------|-----|--------|------|-------|
-    | strata/fast         | 极速 | Q2_0     |  32768  |  ✗  |   ✗    | 48GB | 66.4G |
-    | strata/balanced  ★  | 均衡 | IQ2_XS   | 131072  |  ✓  |   ✓    | 48GB | 68.0G |
-    | strata/quality      | 质量 | IQ3_XXS  | 131072  |  ✗  |   ✗    | 60GB | 75.8G |
-    | strata/long         | 长文 | IQ2_XS   | 262144  |  ✗  |   ✗    | 48GB | 68.0G |
-    | strata/coder        | 编程 | IQ1_M    |  32768  |  ✗  |   ✗    | 32GB | 58.4G |
-    | strata/compact      | 精简 | IQ2_XS   |  32768  |  ✗  |   ✗    | 48GB | 68.0G |
+    | variant             | 模式 | 权重    | ctx     | MTP | vision | VRAM | RAM  | 磁盘  |
+    |---------------------|------|---------|---------|-----|--------|------|------|-------|
+    | strata/fast         | 极速 | Compact |  16384  |  ✗  |   ✗    | 12GB | 32GB | 33.0G |
+    | strata/balanced   ★ | 均衡 | Compact | 131072  |  ✓  |   ✓    | 12GB | 32GB | 33.0G |
+    | strata/compact      | 精简 | Compact |  32768  |  ✗  |   ✗    | 12GB | 32GB | 33.0G |
+    | strata/long         | 长文 | Compact | 262144  |  ✗  |   ✗    | 12GB | 32GB | 33.0G |
 
-    均衡 / 长文 / 精简 共用 IQ2_XS 权重，仅上下文长度不同；
-    编程档使用 Coder 家族权重（独立仓库）。
+    四个模式共用同一套模型文件（Compact .strata + PLE Q4 + MTP + Vision +
+    tokenizer），差异只在 args / MTP / vision 配置（由 ``_patch_model_config``
+    从全特性基线派生）。
 
 任务类型（task_type）：
     - chat：多轮对话生成（OpenAI 兼容 /v1/chat/completions 语义）
@@ -44,92 +44,120 @@ ENGINE_TYPE = "llm"
 # ===== 任务类型（必须与 gateway 的 task_type 逐字一致）=====
 TASK_TYPE = "chat"
 
-# ===== MTP 投机解码取值范围 =====
+# ===== 思考强度取值范围 =====
 REASONING_EFFORTS = ("low", "medium", "high")
 
 # ===== 默认模式 =====
 DEFAULT_MODE = "strata/balanced"
 
-# ===== 6 模式矩阵（单一真相源）=====
+# ===== Qwen4-35B-A3B（官方原生 .strata Compact 档 + PLE Q4）=====
+BASE_MODEL = "Qwen4-35B-A3B"
+QWEN4_FAMILY = "qwen4-35b-a3b"                 # setup.py --family
+QWEN4_MODEL = "Compact"                        # setup.py --model（原生 .strata 档位）
+QWEN4_TAG = "qwen4-35b-a3b-Compact"            # setup.py run_tag → strata-qwen4-35b-a3b-compact.json
+QWEN4_HF_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
+
+# 模型目录内文件名（与 setup.py --gguf-dir 要求的本地名严格一致）
+QWEN4_COMPACT_FILENAME = "Qwen4-35B-A3B-Compact.strata"
+QWEN4_PLE_Q4_FILENAME = "Qwen4-35B-A3B-PLE-Q4.gguf"
+QWEN4_MTP_FILENAME = "Qwen4-35B-A3B-MTP.strata"
+QWEN4_VISION_FILENAME = "Qwen4-35B-A3B-Vision.strata"
+QWEN4_TOKENIZER_DIR = "tokenizer"
+QWEN4_TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "generation_config.json",
+)
+
+# 所有模式共用同一套文件（4 模型文件 + 4 tokenizer）
+QWEN4_MODEL_FILENAMES = (
+    QWEN4_COMPACT_FILENAME,
+    QWEN4_PLE_Q4_FILENAME,
+    QWEN4_MTP_FILENAME,
+    QWEN4_VISION_FILENAME,
+)
+QWEN4_TOKENIZER_RELPATHS = tuple(
+    f"{QWEN4_TOKENIZER_DIR}/{name}" for name in QWEN4_TOKENIZER_FILES
+)
+QWEN4_ALL_RELPATHS = QWEN4_MODEL_FILENAMES + QWEN4_TOKENIZER_RELPATHS
+
+# ===== 4 模式矩阵（单一真相源）=====
 # ⚠️ "name" 必须与 manifest.yaml 的 models.variants[].name 逐字一致
 #    （variant 扫描匹配契约，双处不一致 → UI 扫不到 → 无法触发下载）
-# quant_key  : 对应 Strata setup.py MODELS 的量化档键名
-# file_tag   : 对应 HF 仓库分片文件名中的量化标识（TODO(实测)：待下载后校准）
-# shards     : 分片数（-0000{i}-of-0000{n}）
+# quant_key  : 对应 Strata setup.py MODELS 的档位键名（Compact）
+# family     : setup.py --family（qwen4-35b-a3b）
+# tag        : setup.py run_tag（配置 json = strata-<tag.lower()>.json）
 MODES: list[dict[str, Any]] = [
     # ============================================================
-    # 1. 极速（最低门槛，小上下文）
+    # 1. 极速（小上下文、无 MTP/vision）
     # ============================================================
     {
         "name": "strata/fast",
         "label": "极速",
-        "alias": "Strata-Fast",
-        "quant_key": "Q2_0",
-        "file_tag": "Q2_0",
-        "family": "main",
-        "shards": 2,
-        "ctx": 32768,
+        "alias": "strata-fast",
+        "quant_key": QWEN4_MODEL,
+        "family": QWEN4_FAMILY,
+        "tag": QWEN4_TAG,
+        "ctx": 16384,
         "ctx_min": 8192,
-        "ctx_max": 65536,
+        "ctx_max": 32768,
         "mtp": False,
         "vision": False,
-        "precision": "Q2_0 (GGUF)",
+        "precision": "Compact",
         "loader": "strata",
-        # vram_required = 真实「显存」需求（Strata 官方门槛 12GB+，AI_SETUP.md L45-48）；
-        # 内存需求另由 ram_required_gb 承担（勿混用）
+        # vram_required = 真实「显存」需求（Qwen4 Compact 档官方定位 12–16GB 卡）
         "vram_required": "12GB",
-        "ram_required_gb": 48,
-        "disk_required_gb": 66.4,
-        "expected_cold_start_s": 90,
-        "description": "极速档：Q2_0 权重 + 32K 上下文；显存/内存门槛最低，适合快速对话",
+        "ram_required_gb": 32,
+        "disk_required_gb": 33.0,
+        "expected_cold_start_s": 60,
+        "description": "极速档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），16K 上下文，关闭 MTP/vision；显存/内存占用最低，适合快速短对话",
     },
     # ============================================================
-    # 2. 均衡（★ 默认：质量与长度平衡，含 MTP + vision）
+    # 2. 均衡（★ 默认：128K + MTP + vision）
     # ============================================================
     {
         "name": "strata/balanced",
         "label": "均衡",
-        "alias": "Strata-Balanced",
-        "quant_key": "IQ2_XS",
-        "file_tag": "IQ2_XS",
-        "family": "main",
-        "shards": 2,
+        "alias": "strata-balanced",
+        "quant_key": QWEN4_MODEL,
+        "family": QWEN4_FAMILY,
+        "tag": QWEN4_TAG,
         "ctx": 131072,
         "ctx_min": 32768,
         "ctx_max": 131072,
         "mtp": True,
         "vision": True,
-        "precision": "IQ2_XS (GGUF)",
+        "precision": "Compact",
         "loader": "strata",
         "vram_required": "12GB",
-        "ram_required_gb": 48,
-        "disk_required_gb": 68.0,
-        "expected_cold_start_s": 120,
-        "description": "均衡档（★默认）：IQ2_XS 权重 + 128K 上下文 + MTP 加速 + vision 多模态",
+        "ram_required_gb": 32,
+        "disk_required_gb": 33.0,
+        "expected_cold_start_s": 90,
+        "description": "均衡档（★默认）：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），128K 上下文 + MTP 加速 + vision 多模态",
     },
     # ============================================================
-    # 3. 质量（更高量化档，显存门槛更高）
+    # 3. 精简（低内存环境）
     # ============================================================
     {
-        "name": "strata/quality",
-        "label": "质量",
-        "alias": "Strata-Quality",
-        "quant_key": "IQ3_XXS",
-        "file_tag": "IQ3_XXS",
-        "family": "main",
-        "shards": 2,
-        "ctx": 131072,
-        "ctx_min": 32768,
-        "ctx_max": 131072,
+        "name": "strata/compact",
+        "label": "精简",
+        "alias": "strata-compact",
+        "quant_key": QWEN4_MODEL,
+        "family": QWEN4_FAMILY,
+        "tag": QWEN4_TAG,
+        "ctx": 32768,
+        "ctx_min": 8192,
+        "ctx_max": 65536,
         "mtp": False,
         "vision": False,
-        "precision": "IQ3_XXS (GGUF)",
+        "precision": "Compact",
         "loader": "strata",
-        "vram_required": "16GB",
-        "ram_required_gb": 60,
-        "disk_required_gb": 75.8,
-        "expected_cold_start_s": 150,
-        "description": "质量档：IQ3_XXS 权重 + 128K 上下文；画质/推理质量优先，内存≥60GB",
+        "vram_required": "12GB",
+        "ram_required_gb": 32,
+        "disk_required_gb": 33.0,
+        "expected_cold_start_s": 60,
+        "description": "精简档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），32K 上下文，关闭 MTP/vision；为内存/显存紧张环境降低 KV 占用",
     },
     # ============================================================
     # 4. 长文（超大上下文）
@@ -137,74 +165,22 @@ MODES: list[dict[str, Any]] = [
     {
         "name": "strata/long",
         "label": "长文",
-        "alias": "Strata-Long",
-        "quant_key": "IQ2_XS",
-        "file_tag": "IQ2_XS",
-        "family": "main",
-        "shards": 2,
+        "alias": "strata-long",
+        "quant_key": QWEN4_MODEL,
+        "family": QWEN4_FAMILY,
+        "tag": QWEN4_TAG,
         "ctx": 262144,
         "ctx_min": 131072,
-        "ctx_max": 262144,
+        "ctx_max": 1048576,
         "mtp": False,
         "vision": False,
-        "precision": "IQ2_XS (GGUF)",
+        "precision": "Compact",
         "loader": "strata",
         "vram_required": "12GB",
-        "ram_required_gb": 48,
-        "disk_required_gb": 68.0,
-        "expected_cold_start_s": 180,
-        "description": "长文档档：IQ2_XS 权重 + 256K 上下文；长文本/整本资料处理，KV 显存占用高",
-    },
-    # ============================================================
-    # 5. 编程（Coder 家族权重）
-    # ============================================================
-    {
-        "name": "strata/coder",
-        "label": "编程",
-        "alias": "Strata-Coder",
-        "quant_key": "IQ1_M",
-        "file_tag": "IQ1_M",
-        "family": "coder",
-        "shards": 2,
-        "ctx": 32768,
-        "ctx_min": 8192,
-        "ctx_max": 65536,
-        "mtp": False,
-        "vision": False,
-        "precision": "IQ1_M (GGUF, Coder)",
-        "loader": "strata",
-        "vram_required": "8GB",
         "ram_required_gb": 32,
-        "disk_required_gb": 58.4,
-        # 低显存 ⚠️ 提示（T3.2）：仅「低显存档」声明，供 UI 渲染徽标；其余档为 None（默认）
-        "low_vram_note": "⚠️ 低显存档（8GB；6GB 级为实验性）：需 RAM ≥32GB + NVMe SSD，显存不足时专家层落盘、速度显著变慢，不承诺速度。",
-        "expected_cold_start_s": 90,
-        "description": "编程档：Coder 家族 IQ1_M 权重 + 32K 上下文；代码生成/补全，内存门槛最低",
-    },
-    # ============================================================
-    # 6. 精简（低内存环境）
-    # ============================================================
-    {
-        "name": "strata/compact",
-        "label": "精简",
-        "alias": "Strata-Compact",
-        "quant_key": "IQ2_XS",
-        "file_tag": "IQ2_XS",
-        "family": "main",
-        "shards": 2,
-        "ctx": 32768,
-        "ctx_min": 8192,
-        "ctx_max": 65536,
-        "mtp": False,
-        "vision": False,
-        "precision": "IQ2_XS (GGUF)",
-        "loader": "strata",
-        # vram_required = 真实「显存」需求（Strata 官方门槛 12GB+）；内存需求由 ram_required_gb 承担
-        "vram_required": "12GB",
-        "ram_required_gb": 48,
-        "disk_required_gb": 68.0,
-        "expected_cold_start_s": 90,
-        "description": "精简档：IQ2_XS 权重（低内存模式）+ 32K 上下文；为内存紧张环境降 KV 占用",
+        "disk_required_gb": 33.0,
+        "expected_cold_start_s": 120,
+        "description": "长文档档：底层模型 Qwen4-35B-A3B（主权重 Qwen4-35B-A3B-Compact.strata），256K 上下文，关闭 MTP/vision；长文本/整本资料处理，KV 显存占用高",
     },
 ]
 
@@ -215,43 +191,6 @@ MODE_LOOKUP: dict[str, dict[str, Any]] = {m["name"]: m for m in MODES}
 def get_mode(variant_name: str) -> Optional[dict[str, Any]]:
     """按 variant 名取模式定义（找不到返回 None）。"""
     return MODE_LOOKUP.get(variant_name)
-
-
-# ===== HF 仓库与文件命名（TODO(实测)：待下载后校准精确文件名）=====
-
-# 主家族仓库
-HF_REPO_MAIN = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
-# 编程家族仓库
-HF_REPO_CODER = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF"
-# mmproj（主家族仓库内；vision 模式用）。
-# 注：MTP draft 层不是可下载的 GGUF，由 Strata ``setup.py`` 从 Qwen BF16
-#     checkpoint 抽取构建到 ``<data_dir>/mtp/``，故此处不登记文件名。
-MMPROJ_FILENAME = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
-
-
-def repo_for_family(family: str) -> str:
-    """返回家族对应的 HF 仓库 ID。"""
-    return HF_REPO_CODER if family == "coder" else HF_REPO_MAIN
-
-
-def shard_filename(family: str, file_tag: str, index: int, total: int) -> str:
-    """返回某模式某个分片的文件名。
-
-    Args:
-        family: "main" / "coder"
-        file_tag: 量化标识（如 IQ2_XS）
-        index: 分片序号（1 起）
-        total: 分片总数
-
-    Returns:
-        形如 ``Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf``
-        （coder 家族前缀为 ``Qwen3.8-Flash-Next-Coder``）
-    """
-    stem = "Qwen3.8-Flash-Next-Coder" if family == "coder" else "Qwen3.8-Flash-Next"
-    return (
-        f"{stem}-GSQ-RCO-{file_tag}-"
-        f"{index:05d}-of-{total:05d}.gguf"
-    )
 
 
 class ChatInputs(BaseModel):
@@ -275,7 +214,7 @@ class ChatInputs(BaseModel):
     # ===== 生成参数 =====
     max_tokens: int = Field(512, ge=1, description="最大生成 token 数")
     temperature: float = Field(0.7, ge=0.0, description="采样温度")
-    top_p: float = Field(0.9, gt=0.0, le=1.0, description="核采样阈值")
+    top_p: float = Field(0.95, gt=0.0, le=1.0, description="核采样阈值")
     top_k: int = Field(0, ge=0, description="top-k 采样（0 = 不启用）")
     min_p: float = Field(0.0, ge=0.0, le=1.0, description="min-p 采样（0 = 不启用）")
     seed: Optional[int] = Field(None, description="随机种子（None = 随机）")
@@ -333,9 +272,9 @@ class StrataVariantInfo(VariantInfo):
         - ctx_recommended   ：推荐上下文长度
         - ctx_min / ctx_max ：上下文可调范围
         - mtp               ：是否启用 MTP 投机解码
-        - vision            ：是否含 mmproj 多模态
+        - vision            ：是否含视觉多模态
         - ram_required_gb   ：内存需求（GB）
-        - low_vram_note     ：低显存 ⚠️ 提示（仅低显存档非空，供 UI 渲染）
+        - low_vram_note     ：低显存 ⚠️ 提示（无则 None）
         - disk_required_gb  ：磁盘体积（GB）
         - recommended       ：是否为本机推荐档（由 engine._recommend() 打标）
         - expected_cold_start_s：预期冷启动耗时（秒）
@@ -343,17 +282,17 @@ class StrataVariantInfo(VariantInfo):
 
     model_config = ConfigDict(extra="allow")
 
-    mode: str = Field("", description="模式键（fast/balanced/quality/long/coder/compact）")
-    mode_label: str = Field("", description="模式中文名（极速/均衡/…）")
+    mode: str = Field("", description="模式键（fast/balanced/compact/long）")
+    mode_label: str = Field("", description="模式中文名（极速/均衡/精简/长文）")
     ctx_recommended: int = Field(131072, description="推荐上下文长度")
     ctx_min: int = Field(8192, description="上下文可调下限")
-    ctx_max: int = Field(262144, description="上下文可调上限")
+    ctx_max: int = Field(1048576, description="上下文可调上限")
     mtp: bool = Field(False, description="是否启用 MTP 投机解码")
-    vision: bool = Field(False, description="是否含 mmproj 多模态")
-    ram_required_gb: int = Field(48, description="内存需求（GB）")
+    vision: bool = Field(False, description="是否含视觉多模态")
+    ram_required_gb: int = Field(32, description="内存需求（GB）")
     low_vram_note: Optional[str] = Field(
-        None, description="低显存 ⚠️ 提示（仅低显存档声明，无则 None）"
+        None, description="低显存 ⚠️ 提示（无则 None）"
     )
-    disk_required_gb: float = Field(68.0, description="磁盘体积（GB）")
+    disk_required_gb: float = Field(33.0, description="磁盘体积（GB）")
     recommended: bool = Field(False, description="是否为本机推荐档")
-    expected_cold_start_s: int = Field(120, description="预期冷启动耗时（秒）")
+    expected_cold_start_s: int = Field(90, description="预期冷启动耗时（秒）")

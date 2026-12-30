@@ -9,7 +9,7 @@
 [project]
 name = "strata-llm-engine"
 version = "1.0.0"
-description = "AIReliable Strata LLM 引擎（Qwen3.8-Flash-Next / 125B MoE GGUF 运行引擎）"
+description = "AIReliable Strata LLM 引擎（Qwen4-35B-A3B 原生 .strata 运行引擎）"
 requires-python = ">=3.10,<3.13"
 
 # 引擎运行依赖在 envs/llm-strata/pyproject.toml 中声明

@@ -4,8 +4,8 @@
 ``_xxx_impl`` 方法，封装 ``StrataProcessManager`` 的加载 / 推理 / 卸载 / 模式切换流程。
 
 8 端点契约：
-    - /capabilities  返回 6 个命名模式（含推荐标记 recommended）
-    - /load          校验 bins + GGUF 分片（**只校验不下载**）→ 冷启动 strata.exe
+    - /capabilities  返回 4 个命名模式（含推荐标记 recommended）
+    - /load          校验 bins + Qwen4 模型文件（**只校验不下载**）→ 冷启动 Strata 服务
     - /unload        停止子进程 + 释放状态
     - /infer         解析 ChatInputs → 转发内部 OpenAI 端点 → SSE 推送
     - /status        返回引擎状态（模式 / 内部端口 / pid / 硬件画像）
@@ -21,7 +21,7 @@
 ⚠️ 关键契约：
     1. ``load`` 只校验不下载（缺失抛 RuntimeError，信息含路径 + 仓库 + 下载指引）
     2. 推理失败**必须真实发 stage=error 帧**（R25），不得静默
-    3. ``--expert-cache`` 锁 auto（R17）；MTP spec 默认 4（R19）
+    3. ``--expert-cache`` 锁 auto（R17）；Qwen4 主路线 ``--spec`` 默认 2（R19）
     4. LoRA 不支持；音色管理（data/voice_library.db / data/voices/）零触碰
 """
 
@@ -49,6 +49,7 @@ from aireliable_engine import (
 )
 from aireliable_engine.sse import make_error_frame, make_final_frame, make_frame
 from aireliable_engine.state_machine import RuntimeState
+from fastapi import HTTPException
 
 from .config import EngineConfig
 from .model_scanner import ModelScanner
@@ -103,8 +104,8 @@ def _accumulate_tool_calls(acc: dict[int, dict], tc_list: list[Any]) -> None:
 class StrataEngine(CustomEngine):
     """Strata LLM 推理引擎（integrated 范式）。
 
-    6 个命名模式（见 ``schemas.MODES``），每个模式 = 量化档 + 上下文 + MTP/vision。
-    真实推理由外部二进制 ``strata.exe`` 承担，本类只做：
+    4 个命名模式（见 ``schemas.MODES``，共用 Qwen4-35B-A3B Compact 档 + PLE Q4），
+    每个模式 = 上下文 + MTP/vision 开关。真实推理由 Strata 引擎承担，本类只做：
         - 8 端点契约
         - 模式冷切换（停 → 改写 → 冷启动，失败回滚）
         - 硬件探针 + 推荐
@@ -258,23 +259,18 @@ class StrataEngine(CustomEngine):
         return self._hardware or {}
 
     def _recommend(self) -> str:
-        """显存分层推荐算法，返回推荐模式 variant 名。
+        """显存/内存分层推荐算法，返回推荐模式 variant 名（Qwen4-35B-A3B）。
 
-        依据修正后的 vram_required 语义（fast/balanced/long/compact=12GB、
-        quality=16GB、coder=8GB；内存门槛由 ram_required_gb 承担）分层：
+        Qwen4 Compact 档四个模式统一门槛为 vram_required=12GB /
+        ram_required_gb=32GB，仅 balanced 额外开启 MTP + vision：
 
-            vram≥16 且 ram≥60 → quality
-            vram≥12 且 ram≥48 → balanced（★ 默认，带 vision + MTP）
-            vram≥8  且 ram≥32 → coder
-            ram≥48（显存<8）  → fast（Q2_0 更省显存 + 专家自动 CPU 回退）
-            ram≥32            → coder
-            否则              → compact
+            vram≥12 且 ram≥32 → balanced（★ 默认，带 vision + MTP）
+            否则              → compact（32K 上下文、无 MTP/vision，降 KV 占用）
 
         探针失败 → 保守 balanced。低显存（<12GB）时置 ``self._recommend_note``
-        供 /hardware 与 UI 提示「实验性 / 慢 ⚠️」。
+        供 /hardware 与 UI 提示「慢 ⚠️」。
 
-        注：agent 长上下文场景可手动选 ``strata/long``（256K，无 MTP），
-            不在此自动推荐（默认保持 ★balanced）。
+        注：fast（16K）/ long（256K）仅手动选择，不在此自动推荐。
         """
         hw = self.get_hardware()
         self._recommend_note: Optional[str] = None
@@ -285,37 +281,22 @@ class StrataEngine(CustomEngine):
         ram = hw.get("ram_total_gb") or 0
         vram = hw.get("vram_total_gb") or 0
 
-        # 低显存提示（不影响选档，仅提示用户预期）
-        if vram and vram < 8:
+        if vram and vram < 12:
             self._recommend_note = (
-                "⚠️ 实验性：显存 <8GB。官方不背书（12GB 为推荐下限），"
-                "仅 coder 档（IQ1_M）有机会运行且速度很慢；需 NVMe + ≥32GB 内存，"
-                "专家缓存极小、decode 抖动明显。"
-            )
-        elif vram and vram < 12:
-            self._recommend_note = (
-                "⚠️ 低显存：8–12GB。建议 coder 档（IQ1_M，专家数减半）；"
-                "其余档标称需 12GB，专家缓存小、速度偏慢。"
+                "⚠️ 显存低于官方推荐 12GB：已选择 compact 档（32K 上下文、无 MTP/vision）；"
+                "速度可能偏慢，建议使用 12GB 及以上显存的显卡。"
             )
 
-        # 门禁分层 —— 由高到低挑选「显存与内存都满足」的最高档
-        if vram >= 16 and ram >= 60:
-            logger.info("推荐算法：RAM=%.0fGB/VRAM=%.0fGB → strata/quality", ram, vram)
-            return "strata/quality"
-        if vram >= 12 and ram >= 48:
-            logger.info("推荐算法：RAM=%.0fGB/VRAM=%.0fGB → strata/balanced", ram, vram)
+        if vram >= 12 and ram >= 32:
+            logger.info(
+                "推荐算法：RAM=%.0fGB/VRAM=%.0fGB → strata/balanced", ram, vram
+            )
             return "strata/balanced"
-        if vram >= 8 and ram >= 32:
-            logger.info("推荐算法：RAM=%.0fGB/VRAM=%.0fGB → strata/coder", ram, vram)
-            return "strata/coder"
-        if ram >= 48:
-            logger.info("推荐算法：RAM=%.0fGB/VRAM=%.0fGB（显存<8）→ strata/fast", ram, vram)
-            return "strata/fast"
-        if ram >= 32:
-            logger.info("推荐算法：RAM=%.0fGB → strata/coder", ram)
-            return "strata/coder"
 
-        logger.info("推荐算法：RAM=%.0fGB 低于全部档位门槛 → 保守 strata/compact", ram)
+        logger.info(
+            "推荐算法：RAM=%.0fGB/VRAM=%.0fGB 未达 balanced 门槛 → strata/compact",
+            ram, vram,
+        )
         return "strata/compact"
 
     # ============ 完整性校验（只校验不下载）============
@@ -329,13 +310,13 @@ class StrataEngine(CustomEngine):
             f"Strata 可执行文件缺失：{exe}\n"
             f"  · 二进制目录：{self.config.bins_dir}\n"
             f"  · 期望文件：{exe.name}（Windows）/ strata（Linux）\n"
-            f"  · 官方来源：https://github.com/Niko1221/Strata（Release v0.1.45）\n"
+            f"  · 官方来源：https://github.com/Niko1221/Strata（Release v0.2.46）\n"
             f"请到引擎详情页 → 模型管理 → 下载 strata-bins，"
             f"或手动放置到上述二进制目录后重试。"
         )
 
     def _check_models_dir_integrity(self, variant: str) -> None:
-        """校验该模式的 GGUF 分片（+ vision 模式的 mmproj）存在。
+        """校验该模式的 Qwen4 模型文件（Compact + PLE Q4 + MTP + Vision + tokenizer）存在。
 
         **只校验不下载**：缺失时抛 RuntimeError，信息含
         缺失清单 + 本地路径 + HF 仓库 ID + 模型管理界面下载指引。
@@ -344,7 +325,7 @@ class StrataEngine(CustomEngine):
             raise RuntimeError(
                 f"模型目录不存在：{self.config.model_dir}\n"
                 f"请到引擎详情页 → 模型管理 → 点击「下载缺失文件」，"
-                f"选择镜像源后下载（HF 仓库：ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF）"
+                f"选择镜像源后下载（HF 仓库：strata-engine/Qwen4-35B-A3B-Strata）"
             )
 
         missing: list[str] = []
@@ -356,25 +337,19 @@ class StrataEngine(CustomEngine):
                 missing.append(str(p))
 
         if missing:
-            mode_def = self.scanner.get_variant_definition(variant) or {}
-            repo = (
-                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF"
-                if mode_def.get("family") == "coder"
-                else "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
-            )
             raise RuntimeError(
                 f"模型文件不完整（模式 {variant}），缺失 {len(missing)} 个文件：\n"
                 f"  " + "\n  ".join(missing) + "\n\n"
                 f"请到引擎详情页 → 模型管理 → 点击「下载缺失文件」按钮，"
                 f"选择镜像源后下载。\n"
                 f"本地路径：{self.config.model_dir}\n"
-                f"HuggingFace 仓库：{repo}"
+                f"HuggingFace 仓库：strata-engine/Qwen4-35B-A3B-Strata"
             )
 
     # ============ 7 个 _xxx_impl 实现 ============
 
     async def _capabilities_impl(self) -> CapabilitiesResponse:
-        """GET /capabilities：返回 6 个命名模式（含推荐标记）。"""
+        """GET /capabilities：返回 4 个命名模式（含推荐标记）。"""
         recommended = self._recommend()
 
         variants: list[VariantInfo] = []
@@ -416,12 +391,12 @@ class StrataEngine(CustomEngine):
         )
 
     async def _load_impl(self, variant: Optional[str]) -> LoadResponse:
-        """POST /load：校验 bins + GGUF 分片（**只校验不下载**）→ 冷启动。
+        """POST /load：校验 bins + Qwen4 模型文件（**只校验不下载**）→ 冷启动。
 
         流程：
             1. variant（模式）缺省兜底
             2. bins 完整性校验
-            3. 该模式 GGUF 分片（+ vision 的 mmproj）完整性校验
+            3. 该模式 Qwen4 模型文件（Compact + PLE Q4 + MTP + Vision + tokenizer）完整性校验
             4. 设备解析（不留 "auto" 歧义）
             5. 冷启动 strata.exe 并等待就绪
         """
@@ -446,8 +421,8 @@ class StrataEngine(CustomEngine):
         self._check_models_dir_integrity(variant)
 
         device = self.config.resolve_device()
-        ctx = int(mode_def.get("ctx", 131072))
-        # MTP：模式声明 mtp 时用 config.spec（默认 4），否则 0（关闭，R19）
+        ctx = self.config.resolve_variant_ctx(variant, mode_def)
+        # MTP：模式声明 mtp 时用 config.spec（Qwen4 默认 2），否则 0（关闭，R19）
         spec = self.config.spec if mode_def.get("mtp") else 0
         vision = bool(mode_def.get("vision", False))
 
@@ -473,6 +448,7 @@ class StrataEngine(CustomEngine):
             "加载就绪: mode=%s, ctx=%s, spec=%s, vision=%s, device=%s, internal_port=%s, load_time=%.2fs",
             variant, ctx, spec, vision, device, self.process.internal_port, load_time,
         )
+        await self._report_ctx_status(variant, ctx)
 
         return LoadResponse(
             variant=variant,
@@ -561,6 +537,7 @@ class StrataEngine(CustomEngine):
 
         url = f"{self.process.internal_url}/v1/chat/completions"
         body: dict[str, Any] = {
+            "model": self._internal_model_name(),
             "messages": messages,
             "max_tokens": int(inputs.max_tokens),
             "temperature": float(inputs.temperature),
@@ -782,12 +759,14 @@ class StrataEngine(CustomEngine):
 
         device = self.config.resolve_device()
         spec = self.config.spec if mode_def.get("mtp") else 0
+        ctx = self.config.resolve_variant_ctx(new_mode, mode_def)
         await self.process.switch_mode(
             old_mode=self.process.current_mode, new_mode=new_mode,
-            ctx=int(mode_def.get("ctx", 131072)), spec=spec,
+            ctx=ctx, spec=spec,
             vision=bool(mode_def.get("vision", False)), device=device,
         )
         self.loaded_mode = new_mode
+        await self._report_ctx_status(new_mode, ctx)
         return {
             "mode": new_mode,
             "ctx": self.process.current_ctx,
@@ -797,16 +776,64 @@ class StrataEngine(CustomEngine):
             "pid": self.process.pid,
         }
 
+    async def _report_ctx_status(self, variant: str, ctx: int) -> None:
+        """上报实际加载 ctx 与各 variant 计划 ctx（任务 103 / §二.0.2）。
+
+        失败仅记录 warning，不阻断加载/切换。
+        """
+        try:
+            from aireliable_engine import get_platform_vram_manager
+
+            vram_mgr = await get_platform_vram_manager()
+            try:
+                await vram_mgr.report_loaded(variant=variant, ctx_size=int(ctx))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("上报实际 ctx 失败（不阻断）: %s", e)
+            try:
+                planned = {
+                    m["name"]: self.config.resolve_variant_ctx(m["name"], m)
+                    for m in MODES
+                }
+                await vram_mgr.report_planned_ctx(planned)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("上报 planned_ctx 失败（不阻断）: %s", e)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("获取平台 VRAM 管理器失败（不阻断 ctx 上报）: %s", e)
+
     async def _check_bins_integrity_safe(self) -> None:
         """bins 校验的异步包装（保持接口一致，便于后续扩展异步检测）。"""
         self._check_bins_integrity()
 
+    def _internal_model_name(self) -> str:
+        """内部 serve/server.py 要求的 model 名（0.1.97+ 起 ``model`` 为必填字段）。
+
+        优先取 setup.py 写入配置 json 的 ``model_name``（如 qwen4-35b-a3b-compact）；
+        取不到时回退 ``strata``（官方说明 model name 可任意非空字符串）。
+        """
+        mode = self.process.current_mode
+        if mode:
+            try:
+                _, _, tag, _, _ = StrataProcessManager._mode_to_model(mode)
+                cfg = json.loads(
+                    self.config.model_config_json(tag).read_text(encoding="utf-8-sig")
+                )
+                name = (cfg.get("model_name") or "").strip()
+                if name:
+                    return name
+            except Exception:  # noqa: BLE001
+                pass
+        return "strata"
+
     # ============ LoRA（v1 预留）============
 
     async def _load_lora_impl(self, name: str, weight: float) -> LoraLoadResponse:
-        """POST /lora/load：Strata v1 不支持 LoRA（预留接口）。"""
-        raise RuntimeError("Strata LLM v1 不支持 LoRA（预留接口，后续版本扩展）")
+        """POST /lora/load：Strata v1 不支持 LoRA（预留接口，按协议返回 501）。"""
+        raise HTTPException(
+            status_code=501, detail="Strata LLM v1 不支持 LoRA（预留接口，后续版本扩展）"
+        )
 
     async def _unload_lora_impl(self, name: str) -> LoraUnloadResponse:
-        """POST /lora/unload：Strata v1 不支持 LoRA（预留接口）。"""
-        raise RuntimeError("Strata LLM v1 不支持 LoRA（预留接口，后续版本扩展）")
+        """POST /lora/unload：Strata v1 不支持 LoRA（预留接口，按协议返回 501）。"""
+        raise HTTPException(
+            status_code=501, detail="Strata LLM v1 不支持 LoRA（预留接口，后续版本扩展）"
+        )

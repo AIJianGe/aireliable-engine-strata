@@ -34,12 +34,13 @@
     STRATA_DATA_DIR               Strata 运行时数据目录（与模型目录解耦）
     STRATA_INTERNAL_PORT_START    隐藏端口范围起始（默认 8100）
     STRATA_INTERNAL_PORT_END      隐藏端口范围结束（默认 8200）
-    STRATA_SPEC                   MTP 投机解码深度（默认 4，设 0 关闭以隔离问题，R19）
+    STRATA_SPEC                   MTP 投机解码深度（Qwen4 默认 2，设 0 关闭以隔离问题，R19）
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -50,6 +51,39 @@ from typing import Optional
 from aireliable_engine import EngineConfig as BaseEngineConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_variant_ctx_overrides() -> dict[str, int]:
+    """解析 per-variant ctx 覆盖环境变量（任务 103 / §二.0.2）。
+
+    优先读取通用变量 ``AIRELIABLE_VARIANT_CTX_OVERRIDES``，缺失时兼容回退
+    ``LLAMA_VARIANT_CTX_OVERRIDES``（历史变量）。非法 JSON / 非对象 / 项非正整数
+    时忽略并记录 WARNING（禁止静默采用）。
+    """
+    raw = os.environ.get("AIRELIABLE_VARIANT_CTX_OVERRIDES", "").strip()
+    var_name = "AIRELIABLE_VARIANT_CTX_OVERRIDES"
+    if not raw:
+        raw = os.environ.get("LLAMA_VARIANT_CTX_OVERRIDES", "").strip()
+        var_name = "LLAMA_VARIANT_CTX_OVERRIDES"
+    if not raw:
+        return {}
+
+    result: dict[str, int] = {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        logger.warning("%s JSON 解析失败，已忽略: %s", var_name, e)
+        return result
+    if not isinstance(parsed, dict):
+        logger.warning("%s 不是 JSON 对象，已忽略", var_name)
+        return result
+    for k, v in parsed.items():
+        # bool 是 int 子类，需显式排除
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            logger.warning("%s 项 %s=%r 非正整数，已忽略", var_name, k, v)
+            continue
+        result[str(k)] = v
+    return result
 
 # ===== 常量 =====
 
@@ -71,9 +105,11 @@ DEFAULT_STRATA_BINS_DIR = "D:/myProInstallDir/VLLM/strata/strata-bins"
 # Strata 运行时数据目录默认值（与模型目录解耦；避免 Strata 二次下载 70GB）
 DEFAULT_STRATA_DATA_DIR = "D:/myProInstallDir/VLLM/strata/data"
 
-# Strata 源码目录默认值（setup.py / serve/server.py 所在目录）
-# 真实 HTTP 服务与打包器都在源码里，strata.exe 只是被 serve 派生的底层引擎。
-DEFAULT_STRATA_SRC_DIR = "D:/myProInstallDir/VLLM/strata/_src/Strata-main"
+# Strata 源码目录默认值
+# 0.2.16+ 布局：源码在 <src>/engine，脚本与运行文件在 <src>/terminal/
+# （terminal/setup.py、terminal/serve/server.py、terminal/strata-*.json、terminal/engine-cuda12/）
+# 旧布局（0.1.x）：<src>/setup.py、<src>/serve/server.py、<src>/strata-*.json 等，仍兼容。
+DEFAULT_STRATA_SRC_DIR = "D:/myProInstallDir/VLLM/strata/_src/Strata-0.2.46"
 
 # 本地预构建引擎包目录（setup.py 的 --prebuilt，内含 strata-windows-x64-cuda12.zip）
 DEFAULT_STRATA_PREBUILT_DIR = "D:/myProInstallDir/VLLM/strata"
@@ -89,10 +125,10 @@ DEFAULT_PREPARE_TIMEOUT = 3600.0
 DEFAULT_INTERNAL_PORT_START = 8100
 DEFAULT_INTERNAL_PORT_END = 8200
 
-# MTP 投机解码深度（R19：默认 4；可用 STRATA_SPEC 覆盖为 0 以隔离问题）
-DEFAULT_SPEC = 4
+# MTP 投机解码深度（Qwen4 主路线 --spec 2；可用 STRATA_SPEC 覆盖为 0 以隔离问题）
+DEFAULT_SPEC = 2
 
-# 请求超时（秒）：125B 生成是长任务，留足余量
+# 请求超时（秒）：长上下文/长文本生成为长任务，留足余量
 DEFAULT_REQUEST_TIMEOUT = 3600.0
 # 模型/子进程启动探针超时（秒）
 DEFAULT_LOAD_TIMEOUT = 600.0
@@ -170,6 +206,13 @@ class EngineConfig(BaseEngineConfig):
     # 优先级：manifest.models.default_variant > 此处 config.default_variant > None
     default_variant: Optional[str] = None
 
+    # ===== per-variant ctx 覆盖（任务 103 / §二.0.2）=====
+    # 来源：AIRELIABLE_VARIANT_CTX_OVERRIDES（缺失回退 LLAMA_VARIANT_CTX_OVERRIDES）
+    # 格式：{variant: ctx_size}；由 resolve_variant_ctx 按 manifest 范围校验后生效
+    variant_ctx_overrides: dict[str, int] = field(
+        default_factory=_parse_variant_ctx_overrides
+    )
+
     def __post_init__(self) -> None:
         """推导子路径、统一绝对化并创建运行时目录。
 
@@ -239,42 +282,69 @@ class EngineConfig(BaseEngineConfig):
     # ===== Strata 源码脚本路径（真实 HTTP 服务 + 打包器）=====
 
     @property
+    def terminal_dir(self) -> Path:
+        """0.2.16+ 布局的 ``terminal/`` 目录（脚本与安装产物都在此）。"""
+        return self.strata_src_dir / "terminal"
+
+    @property
+    def is_terminal_layout(self) -> bool:
+        """是否 0.2.16+ 布局（``<src>/terminal/setup.py`` 存在）。"""
+        return (self.terminal_dir / "setup.py").is_file()
+
+    @property
+    def install_home(self) -> Path:
+        """Strata setup 的安装根：0.2.16+ 为 ``<src>/terminal``，旧布局为 ``<src>``。
+
+        setup 写出的运行配置（``strata-<tag>.json``）、日志、引擎
+        （``engine-cuda12/``）、专用 venv（``.venv/``）都在该目录下。
+        """
+        return self.terminal_dir if self.is_terminal_layout else self.strata_src_dir
+
+    @property
     def setup_script(self) -> Path:
-        """Strata 打包/装引擎脚本（setup.py）。"""
+        """Strata 打包/装引擎脚本。
+
+        0.2.16+：``<src>/terminal/setup.py``；旧布局：``<src>/setup.py``。
+        """
+        if self.is_terminal_layout:
+            return self.terminal_dir / "setup.py"
         return self.strata_src_dir / "setup.py"
 
     @property
     def server_script(self) -> Path:
-        """Strata 真实 HTTP 服务脚本（serve/server.py）。
+        """Strata 真实 HTTP 服务脚本。
 
+        0.2.16+：``<src>/terminal/serve/server.py``；旧布局：``<src>/serve/server.py``。
         ``strata.exe`` 本身不认 ``--config/--port``；真正的 OpenAI 兼容服务
         由 ``serve/server.py`` 提供，它再派生 ``strata.exe --serve <真实参数>``。
         """
+        if self.is_terminal_layout:
+            return self.terminal_dir / "serve" / "server.py"
         return self.strata_src_dir / "serve" / "server.py"
 
     def installed_engine_exe(self) -> Path:
-        """setup.py 安装的引擎可执行文件（engine-cuda12/ 或 engine/）。"""
+        """setup.py 安装的引擎可执行文件（``<install_home>/engine-cuda12/`` 或 ``engine/``）。"""
         folder = "engine-cuda12" if int(self.strata_toolkit) == 12 else "engine"
         name = "strata.exe" if sys.platform == "win32" else "strata"
-        return self.strata_src_dir / folder / name
+        return self.install_home / folder / name
 
     def model_config_json(self, tag: str) -> Path:
         """setup.py 为某量化档写出的模型配置 json（``strata-<tag>.json``）。"""
-        return self.strata_src_dir / f"strata-{tag.lower()}.json"
+        return self.install_home / f"strata-{tag.lower()}.json"
 
     def model_config_log(self, tag: str) -> Path:
         """该量化档的引擎日志（``strata-<tag>.log``）。"""
-        return self.strata_src_dir / f"strata-{tag.lower()}.log"
+        return self.install_home / f"strata-{tag.lower()}.log"
 
     @property
     def strata_venv_dir(self) -> Path:
-        """Strata 官方专用虚拟环境目录（``<src>/.venv``）。
+        """Strata 官方专用虚拟环境目录（0.2.16+ 为 ``<src>/terminal/.venv``，旧布局 ``<src>/.venv``）。
 
         与平台引擎 env（``envs/llm-strata``）解耦：setup.py 会把自己的
         依赖（numpy/cmake/ninja/… pinned 版本）pip 安装进这里，
         避免污染平台托管的环境。
         """
-        return self.strata_src_dir / ".venv"
+        return self.install_home / ".venv"
 
     @property
     def strata_venv_python(self) -> Path:
@@ -301,6 +371,38 @@ class EngineConfig(BaseEngineConfig):
 
     # ===== 设备解析 =====
 
+    def resolve_variant_ctx(self, variant: str, mode_def: dict) -> int:
+        """解析某 variant 实际使用的 ctx（任务 103 / §二.0.2）。
+
+        优先级固定：
+            1. 范围内用户 override（config.variant_ctx_overrides[variant]）
+            2. variant 初始默认值（mode_def["ctx"]，与 manifest ctx.recommended 一致）
+
+        override 越界、非正整数时回退默认并记录 WARNING（禁止静默采用）。
+        """
+        default_ctx = int(mode_def.get("ctx", 131072))
+        ctx_min = int(mode_def.get("ctx_min", 1))
+        ctx_max = int(mode_def.get("ctx_max", default_ctx))
+
+        overrides = self.variant_ctx_overrides or {}
+        if variant not in overrides:
+            return default_ctx
+        raw = overrides.get(variant)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            logger.warning(
+                "variant %s 的 ctx override=%r 非正整数，回退默认 ctx=%d",
+                variant, raw, default_ctx,
+            )
+            return default_ctx
+        if raw < ctx_min or raw > ctx_max:
+            logger.warning(
+                "variant %s 的 ctx override=%d 超出范围 [%d, %d]，回退默认 ctx=%d",
+                variant, raw, ctx_min, ctx_max, default_ctx,
+            )
+            return default_ctx
+        logger.info("variant %s 使用用户 ctx override=%d", variant, raw)
+        return raw
+
     def resolve_device(self) -> str:
         """解析推理设备为终态语义（"gpu" / "cpu"）。
 
@@ -313,7 +415,7 @@ class EngineConfig(BaseEngineConfig):
 
         ⚠️ 本引擎不依赖 torch（薄包装层常态），因此 torch 探测失败后**必须**再用
         nvidia-smi 兜底：否则在无 torch 的 GPU 机器上 ``auto`` 会恒回退 cpu，
-        导致 strata.exe 走 CPU 后端（125B 模型不可用）。同时 ``auto`` 不再返回
+        导致 strata 引擎走 CPU 后端（性能不可接受）。同时 ``auto`` 不再返回
         "auto" 未决态——strata.exe 的 json ``cuda``/``backend`` 字段需要具体布尔值。
         """
         device = (self.device or "auto").strip()
@@ -369,6 +471,7 @@ class EngineConfig(BaseEngineConfig):
             "strata_toolkit": int(self.strata_toolkit),
             "device": self.device,
             "spec": self.spec,
+            "variant_ctx_overrides": dict(self.variant_ctx_overrides or {}),
             "log_level": self.log_level,
         }
 
